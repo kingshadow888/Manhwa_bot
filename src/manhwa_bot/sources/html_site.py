@@ -123,7 +123,11 @@ class CssSiteSource(Source):
             if chapter_id in seen:
                 continue
             seen.add(chapter_id)
-            title = self._card_title(node, series_slug, page_title)
+            title = (
+                self._clean_title(page_title)
+                if page_title
+                else self._card_title(node, series_slug, "")
+            )
             chapters.append(
                 Chapter(
                     source=self.name,
@@ -168,15 +172,60 @@ class CssSiteSource(Source):
 
     @staticmethod
     def _page_title(soup: BeautifulSoup) -> str:
-        node = soup.find("h1")
-        if node and node.get_text(strip=True):
-            return node.get_text(" ", strip=True)
+        for node in soup.find_all("h1"):
+            if node.find_parent("noscript") is not None:
+                continue
+            text = re.sub(r"\s+", " ", node.get_text(" ", strip=True)).strip()
+            if text:
+                return text
+        og = soup.find("meta", property="og:title")
+        if og and og.get("content"):
+            text = re.sub(r"\s+", " ", str(og["content"])).strip()
+            if text:
+                return text
         if soup.title and soup.title.string:
             return soup.title.string
         return ""
 
     _GENERIC_ANCHOR_TEXTS = frozenset(
-        {"all chapters", "read more", "start reading", "read now", "view all", "read series"}
+        {
+            "all chapters",
+            "read more",
+            "start reading",
+            "read now",
+            "view all",
+            "read series",
+            "latest",
+            "first",
+            "new",
+            "new chapter",
+            "read",
+            "bookmark",
+            "whatsapp",
+            "facebook",
+            "twitter",
+            "telegram",
+            "pinterest",
+            "log in to comment",
+            "login to comment",
+            "display info",
+            "info",
+            "back",
+        }
+    )
+    _IGNORED_ANCHOR_URL_PARTS = (
+        "/chapter/",
+        "/chapter-",
+        "-chapter-",
+        "/reader/",
+        "wp-login",
+        "redirect_to=",
+        "whatsapp",
+        "facebook.com",
+        "twitter.com",
+        "t.me/",
+        "reddit.com",
+        "pinterest.com",
     )
     _TITLE_BADGE_PREFIX_RE = re.compile(
         r"^(?:(?:hot|new|color|pinned)\s+)*(?:\d+(?:\.\d+)?\s+)?", re.IGNORECASE
@@ -191,16 +240,17 @@ class CssSiteSource(Source):
 
     def _card_title(self, node, slug: str, page_title: str) -> str:
         base = self.config.base_url
+        base_host = urlparse(base).netloc.lower()
         target_series_url = self.config.series_url(slug)
         for ancestor in list(node.parents)[:6]:
             if ancestor.name is None:
                 continue
             for anchor in ancestor.find_all("a", href=True):
                 anchor_url = _abs(anchor["href"], base)
-                if any(
-                    marker in anchor_url
-                    for marker in ("/chapter/", "/chapter-", "-chapter-", "/reader/")
-                ):
+                lower_url = anchor_url.lower()
+                if urlparse(anchor_url).netloc.lower() != base_host:
+                    continue
+                if any(marker in lower_url for marker in self._IGNORED_ANCHOR_URL_PARTS):
                     continue
                 if (
                     _same_page(anchor_url, target_series_url)
@@ -219,7 +269,7 @@ class CssSiteSource(Source):
                     ):
                         return self._clean_title(candidate)
         text = split_series_title(node.get_text(" ", strip=True), self.config.chapter_regex)
-        if text:
+        if text and text.lower() not in self._GENERIC_ANCHOR_TEXTS:
             return self._clean_title(text)
         if page_title and len(page_title) > 2:
             return self._clean_title(page_title)
@@ -255,8 +305,11 @@ class CssSiteSource(Source):
         url = self.config.series_url(series_id)
         html = await self._fetch(url)
         soup = BeautifulSoup(html, "html.parser")
-        title = self._clean_title(self._page_title(soup))
+        title = self._clean_title(self._page_title(soup)) or series_id.replace("-", " ").title()
         chapters = self.parse_chapters(html, url, series_title_override=title)
+        matching = [ch for ch in chapters if ch.series_id.lower() == series_id.lower()]
+        if matching:
+            chapters = matching
         return sorted(chapters, key=_chapter_sort_key, reverse=True)
 
     async def resolve_series(self, reference: str) -> Series:

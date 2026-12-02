@@ -17,11 +17,11 @@ class DummyFetcher:
         self.text = text
         self.calls: list[tuple[str, dict | None]] = []
 
-    async def get_json(self, url, params=None):
+    async def get_json(self, url, params=None, headers=None):
         self.calls.append((url, params))
         return self.payload
 
-    async def get_text(self, url, params=None):
+    async def get_text(self, url, params=None, headers=None):
         self.calls.append((url, params))
         return self.text
 
@@ -86,3 +86,26 @@ def test_chapter_number_extraction():
 def test_site_config_requires_core_keys():
     with pytest.raises(ValueError):
         SiteConfig.from_dict({"name": "half"})
+
+
+def test_series_page_ignores_noscript_and_share_links():
+    html = """
+    <html>
+      <body>
+        <noscript><h1>JavaScript Required</h1></noscript>
+        <div class="wrapper">
+          <h1>Real Manhwa Title</h1>
+          <a href="https://wa.me/?text=https://asuracomic.net/series/my-manhwa">WhatsApp</a>
+          <a href="https://asuracomic.net/wp-login.php?redirect_to=https://asuracomic.net/series/my-manhwa">Log In to Comment</a>
+          <a href="/series/my-manhwa/chapter/44">Latest: Chapter 44</a>
+        </div>
+      </body>
+    </html>
+    """
+    source = CssSiteSource(DummyFetcher(text=html), asura_config())
+    import asyncio
+
+    chapters = asyncio.run(source.series_chapters("my-manhwa"))
+    assert len(chapters) == 1
+    assert chapters[0].series_title == "Real Manhwa Title"
+    assert chapters[0].chapter_label == "44"
