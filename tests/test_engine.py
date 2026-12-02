@@ -201,6 +201,29 @@ def test_feed_new_series_only_announces_only_chapter_one(tmp_path):
     assert [c.chapter_label for c in follow_report.notifications[0].chapters] == ["12"]
 
 
+def test_old_series_with_chapter_15_on_series_page_is_not_announced_as_new(tmp_path):
+    source = FakeSource(
+        latest=[chapter("10", series_id="s1")],
+        per_series={
+            "s-old-reupload": [
+                chapter("15", chapter_id="ch-15", series_id="s-old-reupload"),
+                chapter("1", chapter_id="ch-reup-1", series_id="s-old-reupload"),
+            ]
+        },
+    )
+    storage, engine = build(tmp_path, source, feed_new_series_only=True)
+    storage.set_feed(111, True)
+    assert asyncio.run(engine.check()).notifications == []
+
+    # Homepage/API shows a chapter 1 re-upload, but series page already has chapter 15!
+    source.latest = [
+        chapter("1", chapter_id="ch-reup-1", series_id="s-old-reupload"),
+        chapter("10", series_id="s1"),
+    ]
+    report = asyncio.run(engine.check())
+    assert report.notifications == []
+
+
 def test_mangadex_series_url_is_preserved_after_mark_seen(tmp_path):
     storage = StateStore(tmp_path / "state.json")
     series_id = "c2b2b2b2-2222-4222-8222-222222222222"

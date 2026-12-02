@@ -1,38 +1,63 @@
-"""Telegram bot: /follow, /list, /latest, /check, /feed."""
+"""Telegram bot: buttons, auto-checks, link auto-detect, /follow, /list, /new, /latest, /check."""
 
 from __future__ import annotations
 
+import hashlib
 import html
 import logging
 import re
+from urllib.parse import urlparse
 
-from telegram import BotCommand, Update
+from telegram import (
+    BotCommand,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    ReplyKeyboardMarkup,
+    Update,
+)
 from telegram.constants import ParseMode
-from telegram.ext import Application, CommandHandler, ContextTypes
+from telegram.ext import (
+    Application,
+    CallbackQueryHandler,
+    CommandHandler,
+    ContextTypes,
+    MessageHandler,
+    filters,
+)
 
 from manhwa_bot.config import Settings, load_settings
-from manhwa_bot.engine import ChatNotification, CheckReport, UpdateEngine
+from manhwa_bot.engine import (
+    ChatNotification,
+    CheckReport,
+    UpdateEngine,
+    looks_like_new_work,
+    split_series_key,
+)
 from manhwa_bot.http import Fetcher, FetchError
 from manhwa_bot.models import Chapter, Series
-from manhwa_bot.sources import build_sources
+from manhwa_bot.sources import CssSiteSource, Source, build_sources
 from manhwa_bot.storage import StateStore
 
 logger = logging.getLogger(__name__)
 
 PERSIAN_DIGITS = str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹")
 MANGADEX_URL_RE = re.compile(r"mangadex\.org/(?:title|chapter)/([0-9a-f-]{36})", re.IGNORECASE)
+URL_RE = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
 
-HELP_TEXT = (
-    "سلام! من چپترهای جدید مانهوا را برایت پیدا می‌کنم.\n\n"
-    "<b>دستورها</b>\n"
-    "/latest [منبع] – تازه‌ترین چپترها (مثلاً /latest mangadex)\n"
-    "/follow &lt;منبع&gt; &lt;لینک یا شناسه&gt; – دنبال کردن یک سری\n"
-    "/unfollow &lt;شماره یا شناسه&gt; – حذف از دنبال‌شده‌ها\n"
-    "/list – سری‌هایی که دنبال می‌کنی\n"
-    "/feed on | off – فید کلی همه چپترهای جدید\n"
-    "/sites – منابع فعال\n"
-    "/check – بررسی فوری\n"
-    "/help – همین راهنما"
+BTN_LIST = "📚 کارهای من"
+BTN_NEW = "🆕 کارهای جدید الان"
+BTN_ADD = "➕ اضافه کردن کار"
+BTN_CHECK = "🔍 چک کردن الان"
+BTN_SITES = "🌐 سایت‌ها"
+BTN_SETTINGS = "⚙️ وضعیت و تنظیمات"
+
+MAIN_MENU = ReplyKeyboardMarkup(
+    [
+        [BTN_LIST, BTN_NEW],
+        [BTN_ADD, BTN_CHECK],
+        [BTN_SITES, BTN_SETTINGS],
+    ],
+    resize_keyboard=True,
 )
 
 
@@ -44,13 +69,46 @@ def esc(value: str | None) -> str:
     return html.escape(value or "", quote=False)
 
 
+def format_interval_fa(minutes: int) -> str:
+    if minutes >= 60 and minutes % 60 == 0:
+        hours = minutes // 60
+        return f"هر {fa(hours)} ساعت یه بار"
+    return f"هر {fa(minutes)} دقیقه یه بار"
+
+
+def _host(url: str) -> str:
+    netloc = urlparse(url).netloc.lower()
+    if netloc.startswith("www."):
+        netloc = netloc[4:]
+    return netloc
+
+
+def detect_source_from_url(url: str, sources: dict[str, Source]) -> str | None:
+    host = _host(url)
+    if not host:
+        return None
+    if "mangadex.org" in host and "mangadex" in sources:
+        return "mangadex"
+    for name, source in sources.items():
+        if isinstance(source, CssSiteSource):
+            site_host = _host(source.config.base_url)
+            if site_host and (host == site_host or host.endswith("." + site_host)):
+                return name
+    return None
+
+
 def chapter_message(
     chapter: Chapter, series_url: str = "", *, is_new_series: bool = False
 ) -> str:
     prefix = "🆕 کار جدید: " if is_new_series else "📖 "
     heading = f"{prefix}<b>{esc(chapter.series_title)}</b>"
     label = chapter.chapter_label or "?"
-    lines = [heading, f"چپتر {esc(fa(label))} منتشر شد"]
+    lines = [
+        heading,
+        "━━━━━━━━━━━━━━",
+        f"🌐 منبع: <code>{esc(chapter.source)}</code>",
+        f"✨ چپتر {esc(fa(label))} منتشر شد",
+    ]
     extra_title = chapter.title.strip()
     if (
         extra_title
@@ -58,10 +116,10 @@ def chapter_message(
         and not extra_title.lower().startswith("chapter")
         and extra_title.lower() != chapter.series_title.lower()
     ):
-        lines.append(f"عنوان: {esc(extra_title)}")
+        lines.append(f"📝 عنوان: {esc(extra_title)}")
     lines.append(f'🔗 <a href="{html.escape(chapter.url, quote=True)}">خواندن چپتر</a>')
     if series_url:
-        lines.append(f'<a href="{html.escape(series_url, quote=True)}">صفحه سری</a>')
+        lines.append(f'📌 <a href="{html.escape(series_url, quote=True)}">صفحه سری</a>')
     return "\n".join(lines)
 
 
@@ -73,17 +131,23 @@ def notification_message(notification: ChatNotification) -> str:
             is_new_series=notification.is_new_series,
         )
     prefix = "🆕 کار جدید: " if notification.is_new_series else "📚 "
+    source_name = notification.chapters[0].source if notification.chapters else ""
     lines = [
         f"{prefix}<b>{esc(notification.series_title)}</b> — "
-        f"{fa(len(notification.chapters))} چپتر جدید"
+        f"{fa(len(notification.chapters))} چپتر جدید",
+        "━━━━━━━━━━━━━━",
     ]
+    if source_name:
+        lines.append(f"🌐 منبع: <code>{esc(source_name)}</code>")
     for chapter in notification.chapters:
         label = esc(fa(chapter.chapter_label or "?"))
         lines.append(
             f'• چپتر {label} — <a href="{html.escape(chapter.url, quote=True)}">خواندن</a>'
         )
     if notification.series_url:
-        lines.append(f'<a href="{html.escape(notification.series_url, quote=True)}">صفحه سری</a>')
+        lines.append(
+            f'📌 <a href="{html.escape(notification.series_url, quote=True)}">صفحه سری</a>'
+        )
     return "\n".join(lines)
 
 
@@ -102,6 +166,10 @@ def series_reference(reference: str) -> str:
     return reference.strip()
 
 
+def _key_token(series_key: str) -> str:
+    return hashlib.sha1(series_key.encode("utf-8")).hexdigest()[:12]
+
+
 class ManhwaBot:
     def __init__(self, settings: Settings) -> None:
         settings.validate()
@@ -118,36 +186,115 @@ class ManhwaBot:
             max_chapters=settings.max_chapters_per_series,
         )
         self.engine = UpdateEngine(self.storage, self.sources, settings)
-        self.application = Application.builder().token(settings.bot_token).build()
+        self._action_keys: dict[str, str] = {}
+        self.application = (
+            Application.builder()
+            .token(settings.bot_token)
+            .post_init(self.post_init)
+            .post_shutdown(self.post_shutdown)
+            .build()
+        )
         self._register()
+
+    # helpers ---------------------------------------------------------------
+
+    def _register_action_key(self, series_key: str) -> str:
+        token = _key_token(series_key)
+        self._action_keys[token] = series_key
+        return token
+
+    def _source_label(self, name: str) -> str:
+        source = self.sources.get(name)
+        if isinstance(source, CssSiteSource):
+            return source.config.extra.get("label") or source.config.name
+        return "MangaDex" if name == "mangadex" else name
+
+    def _notification_markup(self, notification: ChatNotification) -> InlineKeyboardMarkup | None:
+        rows: list[list[InlineKeyboardButton]] = []
+        link_row: list[InlineKeyboardButton] = []
+        if len(notification.chapters) == 1 and notification.chapters[0].url:
+            link_row.append(
+                InlineKeyboardButton("📖 خوندن چپتر", url=notification.chapters[0].url)
+            )
+        if notification.series_url:
+            link_row.append(InlineKeyboardButton("📌 صفحه کار", url=notification.series_url))
+        if link_row:
+            rows.append(link_row)
+        if (
+            notification.is_new_series
+            and notification.series_key
+            and notification.series_key not in self.storage.follows(notification.chat_id)
+        ):
+            token = self._register_action_key(notification.series_key)
+            rows.append(
+                [InlineKeyboardButton("➕ فالو کردن این کار", callback_data=f"flw:{token}")]
+            )
+        return InlineKeyboardMarkup(rows) if rows else None
+
+    def _settings_text_and_markup(self, chat_id: int) -> tuple[str, InlineKeyboardMarkup]:
+        chat = self.storage.chat(chat_id)
+        feed_on = bool(chat.get("feed"))
+        follows_count = len(chat.get("follows", []))
+        interval_txt = format_interval_fa(self.settings.interval_minutes)
+        feed_badge = "🟢 روشن" if feed_on else "🔴 خاموش"
+        mode_txt = "فقط کارهای جدید (چپتر ۱)" if self.settings.feed_new_series_only else "همه چپترهای جدید"
+        text = (
+            "⚙️ <b>وضعیت و تنظیمات ربات</b>\n"
+            "━━━━━━━━━━━━━━\n"
+            f"⏰ بررسی خودکار: <b>{interval_txt}</b>\n"
+            f"🔔 اعلان کارهای جدید: <b>{feed_badge}</b>\n"
+            f"🎯 حالت فید: {mode_txt}\n"
+            f"📚 کارهای فالوشده: <b>{fa(follows_count)}</b>\n"
+            f"🌐 سایت‌های فعال: <b>{fa(len(self.sources))}</b>\n\n"
+            "خیالت راحت، من خودم سر وقت همه سایت‌ها رو چک می‌کنم و خبر میدم."
+        )
+        toggle_label = (
+            "🔕 خاموش کردن اعلان کارهای جدید" if feed_on else "🔔 روشن کردن اعلان کارهای جدید"
+        )
+        toggle_data = "feed:off" if feed_on else "feed:on"
+        markup = InlineKeyboardMarkup(
+            [
+                [InlineKeyboardButton(toggle_label, callback_data=toggle_data)],
+                [InlineKeyboardButton("🔍 همین الان یه چک بکن", callback_data="do:check")],
+            ]
+        )
+        return text, markup
 
     # setup -----------------------------------------------------------------
 
     def _register(self) -> None:
         handlers = {
             "start": self.cmd_start,
-            "help": self.cmd_start,
+            "help": self.cmd_help,
+            "new": self.cmd_new,
             "latest": self.cmd_latest,
             "follow": self.cmd_follow,
             "unfollow": self.cmd_unfollow,
             "list": self.cmd_list,
             "feed": self.cmd_feed,
             "sites": self.cmd_sites,
+            "status": self.cmd_settings,
             "check": self.cmd_check,
         }
         for name, callback in handlers.items():
             self.application.add_handler(CommandHandler(name, callback))
+        self.application.add_handler(CallbackQueryHandler(self.on_callback))
+        self.application.add_handler(
+            MessageHandler(filters.TEXT & ~filters.COMMAND, self.on_text)
+        )
 
     async def post_init(self, application: Application) -> None:
         await application.bot.set_my_commands(
             [
-                BotCommand("latest", "تازه‌ترین چپترها"),
-                BotCommand("follow", "دنبال کردن یک سری"),
-                BotCommand("unfollow", "حذف سری از دنبال‌شده‌ها"),
-                BotCommand("list", "لیست دنبال‌شده‌ها"),
-                BotCommand("feed", "فید کلی: on / off"),
-                BotCommand("sites", "منابع فعال"),
-                BotCommand("check", "بررسی فوری"),
+                BotCommand("start", "منوی اصلی و شروع"),
+                BotCommand("list", "لیست کارهای فالوشده"),
+                BotCommand("new", "کارهای جدید (چپتر ۱) روی سایت‌ها"),
+                BotCommand("follow", "اضافه کردن کار جدید به لیستت"),
+                BotCommand("unfollow", "حذف کار از لیست"),
+                BotCommand("status", "وضعیت چک خودکار و تنظیمات"),
+                BotCommand("sites", "لیست سایت‌های فعال"),
+                BotCommand("check", "چک کردن فوری"),
+                BotCommand("latest", "آخرین چپترهای منتشرشده"),
                 BotCommand("help", "راهنما"),
             ]
         )
@@ -180,84 +327,24 @@ class ManhwaBot:
                     text=notification_message(notification),
                     parse_mode=ParseMode.HTML,
                     disable_web_page_preview=True,
+                    reply_markup=self._notification_markup(notification),
                 )
             except Exception as exc:  # pragma: no cover - network dependent
                 logger.warning("ارسال به %s ناموفق بود: %s", notification.chat_id, exc)
 
-    # commands --------------------------------------------------------------
+    # core follow helper ----------------------------------------------------
 
-    async def cmd_start(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-        if update.effective_chat:
-            self.storage.chat(update.effective_chat.id)
-        available = "، ".join(sorted(self.sources)) or "هیچ"
-        await update.message.reply_text(
-            f"{HELP_TEXT}\n\nمنابع فعال: {esc(available)}", parse_mode=ParseMode.HTML
-        )
-
-    async def cmd_sites(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-        if not self.sources:
-            await update.message.reply_text("هیچ منبعی فعال نیست؛ sites.json را بررسی کنید.")
-            return
-        lines = ["<b>منابع فعال</b>"]
-        for name in sorted(self.sources):
-            lines.append(f"• <code>{esc(name)}</code>")
-        lines.append("\nمثال: /follow mangadex https://mangadex.org/title/<شناسه>")
-        await update.message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
-
-    async def cmd_latest(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-        name = (context.args[0].strip().lower() if context.args else "") or None
-        sources = [name] if name else list(self.settings.feed_sources)
-        messages: list[str] = []
-        for source_name in sources:
-            source = self.sources.get(source_name)
-            if source is None:
-                messages.append(f"منبع «{esc(source_name)}» فعال نیست. /sites")
-                continue
-            try:
-                chapters = await source.latest_chapters()
-            except (FetchError, ValueError) as exc:
-                messages.append(f"دریافت از {esc(source_name)} ناموفق بود: {esc(str(exc))}")
-                continue
-            if not chapters:
-                messages.append(f"{esc(source_name)}: چپتری پیدا نشد.")
-                continue
-            lines = [f"<b>تازه‌ترین {esc(source_name)}</b>"]
-            for chapter in chapters[:10]:
-                label = esc(fa(chapter.chapter_label or "?"))
-                link = html.escape(chapter.url, quote=True)
-                lines.append(
-                    f'• <a href="{link}">{esc(chapter.series_title)}</a> — چپتر {label}'
-                )
-            messages.append("\n".join(lines))
-        if not messages:
-            await update.message.reply_text("هیچ منبعی برای بررسی تنظیم نشده است. /sites را ببینید.")
-            return
-        await update.message.reply_text(
-            "\n\n".join(messages), parse_mode=ParseMode.HTML, disable_web_page_preview=True
-        )
-
-    async def cmd_follow(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-        chat_id = update.effective_chat.id
-        parsed = parse_follow_args(context.args or [])
-        if parsed is None:
-            await update.message.reply_text(
-                "شکل درست: /follow mangadex https://mangadex.org/title/…\n"
-                "یا: /follow asura https://asurascans.com/comics/…",
-            )
-            return
-        source_name, reference = parsed
+    async def _follow_single(
+        self, chat_id: int, source_name: str, reference: str
+    ) -> tuple[bool, str]:
         source = self.sources.get(source_name)
         if source is None:
-            await update.message.reply_text(
-                f"منبع «{source_name}» شناخته نشد. /sites را ببینید."
-            )
-            return
+            return False, f"❌ منبع «{esc(source_name)}» رو ندارم. از دکمه «{BTN_SITES}» سایت‌های فعال رو ببین."
         try:
             series = await source.resolve_series(series_reference(reference))
             chapters = await source.series_chapters(series.series_id)
         except (FetchError, ValueError) as exc:
-            await update.message.reply_text(f"پیدا نشد: {exc}")
-            return
+            return False, f"❌ نتونستم این لینک رو بخونم: {esc(str(exc))}"
         if not series.title and chapters:
             series = Series(series.source, series.series_id, chapters[0].series_title, series.url)
 
@@ -268,19 +355,202 @@ class ManhwaBot:
             self.storage.mark_seen(key, chapters)
 
         if not added:
-            await update.message.reply_text(f"«{series.title}» از قبل در لیست توست.")
-            return
+            return False, f"ℹ️ «<b>{esc(series.title)}</b>» از قبل تو لیستت هست."
+
         latest = (
-            f"\nآخرین چپتر: {esc(fa(chapters[0].chapter_label or '?'))}"
+            f"آخرین چپتر فعلی: <b>{esc(fa(chapters[0].chapter_label or '?'))}</b>"
             if chapters
-            else "\nهنوز چپتری منتشر نشده."
+            else "هنوز چپتری روش ثبت نشده"
+        )
+        return (
+            True,
+            f"✅ «<b>{esc(series.title)}</b>» به لیستت اضافه شد!\n"
+            f"🌐 منبع: <code>{esc(source_name)}</code> | {latest}\n"
+            "از این به بعد چپتر جدیدش بیاد خودم خبرت می‌کنم.",
+        )
+
+    # commands --------------------------------------------------------------
+
+    async def cmd_start(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        chat_id = update.effective_chat.id
+        self.storage.register_chat(chat_id, default_feed=True)
+        chat = self.storage.chat(chat_id)
+        feed_state = "🟢 روشن" if chat.get("feed") else "🔴 خاموش"
+        interval_txt = format_interval_fa(self.settings.interval_minutes)
+        text = (
+            "سلام! 👋 خوش اومدی.\n\n"
+            "خیالت راحت باشه، لازم نیست خودت مدام سایت‌ها رو چک کنی:\n"
+            f"• ⏰ <b>{interval_txt} خودکار</b> همه سایت‌ها رو می‌گردم.\n"
+            "• 🆕 هر <b>کار جدیدی</b> (چپتر ۱) اضافه بشه، سریع همینجا بهت خبر میدم.\n"
+            "• 📖 از <b>کارهایی که فالو کردی</b> چپتر تازه بیاد، بلافاصله می‌فرستم.\n\n"
+            "➕ <b>چطوری کارهای خودت رو اضافه کنی؟</b>\n"
+            "فقط لینک صفحه مانهوا رو همینجا بفرست (حتی چندتا لینک با هم!) — خودم می‌فهمم مال کدوم سایته و فالوش می‌کنم.\n\n"
+            f"🔔 اعلان کارهای جدید: <b>{feed_state}</b>\n"
+            f"🌐 سایت‌های فعال: <b>{fa(len(self.sources))} سایت</b>"
         )
         await update.message.reply_text(
-            f"✅ «<b>{esc(series.title)}</b>» دنبال می‌شود.{latest}\n"
-            f"شناسه: <code>{esc(key)}</code>\n"
-            "از این به بعد چپترهای تازه را برایت می‌فرستم.",
-            parse_mode=ParseMode.HTML,
+            text, parse_mode=ParseMode.HTML, reply_markup=MAIN_MENU
         )
+
+    async def cmd_help(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        interval_txt = format_interval_fa(self.settings.interval_minutes)
+        text = (
+            "📌 <b>راهنمای سریع</b>\n"
+            "━━━━━━━━━━━━━━\n"
+            f"من {interval_txt} خودکار سایت‌ها رو چک می‌کنم؛ نیازی به کار دستی نیست.\n\n"
+            "• <b>فالو کردن کارهای خودت:</b> فقط لینک صفحه مانهوا رو تو چت بفرست (تکی یا چندتایی). "
+            "یا از دستور <code>/follow لینک</code> استفاده کن.\n"
+            f"• <b>{BTN_LIST}:</b> دیدن و حذف کارهایی که فالو کردی.\n"
+            f"• <b>{BTN_NEW}:</b> نشون دادن کارهای جدیدی (چپتر ۱) که الان رو سایت‌ها هستن.\n"
+            f"• <b>{BTN_CHECK}:</b> اگه خواستی خارج از نوبت ۶ ساعته همین الان چک کنم.\n"
+            f"• <b>{BTN_SETTINGS}:</b> روشن/خاموش کردن اعلان کارهای جدید.\n"
+            "• <code>/latest نام_سایت</code>: دیدن آخرین چپترهای یک سایت خاص."
+        )
+        await update.message.reply_text(
+            text, parse_mode=ParseMode.HTML, reply_markup=MAIN_MENU
+        )
+
+    async def cmd_sites(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not self.sources:
+            await update.message.reply_text(
+                "فعلاً هیچ سایتی فعال نیست؛ فایل sites.json رو چک کن.", reply_markup=MAIN_MENU
+            )
+            return
+        lines = ["🌐 <b>سایت‌هایی که الان چک می‌کنم</b>", "━━━━━━━━━━━━━━"]
+        for name in sorted(self.sources):
+            source = self.sources[name]
+            if isinstance(source, CssSiteSource):
+                url = source.config.base_url
+                lines.append(f'• <code>{esc(name)}</code> — <a href="{html.escape(url, quote=True)}">{esc(_host(url))}</a>')
+            else:
+                lines.append('• <code>mangadex</code> — <a href="https://mangadex.org">mangadex.org</a>')
+        lines.append("\n💡 برای فالو کردن، فقط لینک هر کدوم از این سایت‌ها رو همینجا بفرست!")
+        await update.message.reply_text(
+            "\n".join(lines),
+            parse_mode=ParseMode.HTML,
+            disable_web_page_preview=True,
+            reply_markup=MAIN_MENU,
+        )
+
+    async def cmd_settings(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        chat_id = update.effective_chat.id
+        text, markup = self._settings_text_and_markup(chat_id)
+        await update.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
+
+    async def cmd_new(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        status_msg = await update.message.reply_text("دارم دنبال کارهای جدید (چپتر ۱) تو سایت‌ها می‌گردم… 🔎")
+        found_sections: list[str] = []
+        for source_name in self.settings.feed_sources:
+            source = self.sources.get(source_name)
+            if source is None:
+                continue
+            try:
+                chapters = await source.latest_chapters()
+            except Exception:
+                continue
+            by_series: dict[str, list[Chapter]] = {}
+            for ch in chapters:
+                by_series.setdefault(ch.series_key, []).append(ch)
+            new_works: list[Chapter] = []
+            for series_chapters in by_series.values():
+                if looks_like_new_work(
+                    series_chapters, max_chapter=self.settings.new_series_max_chapter
+                ):
+                    new_works.append(series_chapters[0])
+            if new_works:
+                lines = [f"🌐 <b>{esc(source_name)}</b>"]
+                for ch in new_works[:8]:
+                    label = esc(fa(ch.chapter_label or "?"))
+                    link = html.escape(ch.url, quote=True)
+                    lines.append(f'• <a href="{link}">{esc(ch.series_title)}</a> — چپتر {label}')
+                found_sections.append("\n".join(lines))
+
+        if not found_sections:
+            await status_msg.edit_text(
+                "الان تو صفحه اول سایت‌ها کار جدیدی با چپتر ۱ پیدا نکردم 👍\n"
+                "نگران نباش، خودم خودکار هر چند ساعت چک می‌کنم و هر وقت کار جدیدی بیاد خبرت می‌کنم."
+            )
+            return
+
+        header = "🆕 <b>کارهای جدیدی که الان رو سایت‌ها پیدا کردم (چپتر ۱ تا ۳):</b>\n━━━━━━━━━━━━━━\n\n"
+        body = "\n\n".join(found_sections)
+        text = (header + body)[:4000]
+        await status_msg.edit_text(
+            text, parse_mode=ParseMode.HTML, disable_web_page_preview=True
+        )
+
+    async def cmd_latest(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        name = (context.args[0].strip().lower() if context.args else "") or None
+        sources = [name] if name else list(self.settings.feed_sources)
+        messages: list[str] = []
+        for source_name in sources:
+            source = self.sources.get(source_name)
+            if source is None:
+                messages.append(f"منبع «{esc(source_name)}» فعال نیست. /sites رو ببین.")
+                continue
+            try:
+                chapters = await source.latest_chapters()
+            except (FetchError, ValueError) as exc:
+                messages.append(f"از {esc(source_name)} نتونستم بگیرم: {esc(str(exc))}")
+                continue
+            if not chapters:
+                messages.append(f"{esc(source_name)}: چپتری پیدا نشد.")
+                continue
+            lines = [f"🌐 <b>آخرین چپترهای {esc(source_name)}</b>"]
+            for chapter in chapters[:6]:
+                label = esc(fa(chapter.chapter_label or "?"))
+                link = html.escape(chapter.url, quote=True)
+                lines.append(
+                    f'• <a href="{link}">{esc(chapter.series_title)}</a> — چپتر {label}'
+                )
+            messages.append("\n".join(lines))
+        if not messages:
+            await update.message.reply_text("هیچ منبعی تنظیم نشده! /sites رو ببین.")
+            return
+        text = "\n\n".join(messages)
+        if len(text) > 4000:
+            text = text[:3960] + "\n\n… (برای دیدن کامل یک سایت بزن: /latest asura)"
+        await update.message.reply_text(
+            text, parse_mode=ParseMode.HTML, disable_web_page_preview=True, reply_markup=MAIN_MENU
+        )
+
+    async def cmd_follow(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        chat_id = update.effective_chat.id
+        args = context.args or []
+        if not args:
+            await update.message.reply_text(
+                "کافیه لینک صفحه مانهوا رو همینجا بفرستی! مثلاً:\n"
+                "<code>https://asurascans.com/comics/...</code>\n\n"
+                "حتی می‌تونی چندتا لینک رو با هم بفرستی تا همه رو یک‌جا برات فالو کنم.",
+                parse_mode=ParseMode.HTML,
+                reply_markup=MAIN_MENU,
+            )
+            return
+
+        if len(args) == 1 and args[0].startswith(("http://", "https://")):
+            url = args[0].strip()
+            detected = detect_source_from_url(url, self.sources)
+            if not detected:
+                await update.message.reply_text(
+                    "این سایت رو نمی‌شناسم 🤔 با دکمه «🌐 سایت‌ها» ببین کدوم سایت‌ها پشتیبانی میشن.",
+                    reply_markup=MAIN_MENU,
+                )
+                return
+            source_name, reference = detected, url
+        else:
+            parsed = parse_follow_args(args)
+            if parsed is None:
+                await update.message.reply_text(
+                    "یا مستقیم لینک رو بفرست، یا این‌طوری بزن:\n"
+                    "/follow asura https://asurascans.com/comics/…",
+                    reply_markup=MAIN_MENU,
+                )
+                return
+            source_name, reference = parsed
+
+        wait_msg = await update.message.reply_text("یه لحظه، دارم چک می‌کنم… ⏳")
+        _, reply = await self._follow_single(chat_id, source_name, reference)
+        await wait_msg.edit_text(reply, parse_mode=ParseMode.HTML)
 
     def _resolve_follow_key(self, chat_id: int, token: str) -> str | None:
         follows = self.storage.follows(chat_id)
@@ -297,92 +567,249 @@ class ManhwaBot:
         chat_id = update.effective_chat.id
         if not context.args:
             await update.message.reply_text(
-                "شماره سری را از /list بگیر و بفرست: /unfollow 2"
+                "شماره کار رو از «📚 کارهای من» ببین و بزن، مثلاً: /unfollow 2\n"
+                "یا مستقیم روی دکمه حذف زیر لیست بزن.",
+                reply_markup=MAIN_MENU,
             )
             return
         token = " ".join(context.args).strip()
         if token in {"all", "همه"}:
             for key in list(self.storage.follows(chat_id)):
                 self.storage.remove_follow(chat_id, key)
-            await update.message.reply_text("همه سری‌ها از لیستت حذف شدند.")
+            await update.message.reply_text("همه کارها از لیستت پاک شدن 👍", reply_markup=MAIN_MENU)
             return
         key = self._resolve_follow_key(chat_id, token)
         if key is None or not self.storage.remove_follow(chat_id, key):
-            await update.message.reply_text("پیدا نشد. /list را ببین.")
+            await update.message.reply_text("همچین کاری تو لیستت پیدا نکردم! «📚 کارهای من» رو ببین.")
             return
         info = self.storage.series_info(key) or {}
         await update.message.reply_text(
-            f"حذف شد: {info.get('title') or key}"
+            f"🗑 از لیستت حذف شد: {info.get('title') or key}", reply_markup=MAIN_MENU
         )
 
-    async def cmd_list(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-        chat_id = update.effective_chat.id
+    def _build_list_message(self, chat_id: int) -> tuple[str, InlineKeyboardMarkup | None]:
         follows = self.storage.follows(chat_id)
         chat = self.storage.chat(chat_id)
-        feed_state = "روشن" if chat.get("feed") else "خاموش"
+        feed_state = "🟢 روشن" if chat.get("feed") else "🔴 خاموش"
         if not follows:
-            await update.message.reply_text(
-                f"لیستت خالی است. فید کلی: {feed_state}\nمثال: /follow mangadex <لینک سری>"
+            text = (
+                "📚 <b>لیست کارهای تو فعلاً خالیه!</b>\n"
+                f"🔔 اعلان کارهای جدید: {feed_state}\n\n"
+                "برای اضافه کردن، فقط لینک هر مانهوایی که می‌خونی رو همینجا بفرست (تکی یا چندتایی)."
             )
-            return
-        lines = [f"<b>دنبال‌شده‌ها</b> (فید کلی: {feed_state})"]
+            return text, None
+
+        lines = [
+            f"📚 <b>کارهایی که دنبال می‌کنی ({fa(len(follows))} تا)</b>",
+            f"🔔 اعلان کارهای جدید: {feed_state}",
+            "━━━━━━━━━━━━━━",
+        ]
+        buttons: list[list[InlineKeyboardButton]] = []
+        row: list[InlineKeyboardButton] = []
         for index, key in enumerate(follows, start=1):
             info = self.storage.series_info(key) or {}
+            source_name, _ = split_series_key(key)
             title = esc(info.get("title") or key)
             url = info.get("url") or ""
             name = f'<a href="{html.escape(url, quote=True)}">{title}</a>' if url else title
             last = info.get("last") or ""
             suffix = f" — چپتر {esc(fa(last))}" if last else ""
-            lines.append(f"{fa(index)}. {name}{suffix}")
-        lines.append("\nحذف: /unfollow <شماره>")
+            lines.append(f"{fa(index)}. {name}{suffix} <i>({esc(source_name)})</i>")
+            if index <= 12:
+                tok = self._register_action_key(key)
+                row.append(InlineKeyboardButton(f"🗑 حذف {fa(index)}", callback_data=f"unf:{tok}"))
+                if len(row) == 3:
+                    buttons.append(row)
+                    row = []
+        if row:
+            buttons.append(row)
+        if len(follows) > 12:
+            lines.append("\nبرای حذف شماره‌های بالاتر بزن: <code>/unfollow شماره</code>")
+        markup = InlineKeyboardMarkup(buttons) if buttons else None
+        return "\n".join(lines), markup
+
+    async def cmd_list(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        chat_id = update.effective_chat.id
+        text, markup = self._build_list_message(chat_id)
         await update.message.reply_text(
-            "\n".join(lines), parse_mode=ParseMode.HTML, disable_web_page_preview=True
+            text,
+            parse_mode=ParseMode.HTML,
+            disable_web_page_preview=True,
+            reply_markup=markup or MAIN_MENU,
         )
 
     async def cmd_feed(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         chat_id = update.effective_chat.id
-        wants = (context.args[0].strip().lower() if context.args else "")
+        wants = context.args[0].strip().lower() if context.args else ""
         if wants not in {"on", "off"}:
-            current = self.storage.chat(chat_id).get("feed")
-            await update.message.reply_text(
-                f"فید کلی الان {'روشن' if current else 'خاموش'} است.\n"
-                "روشن کردن: /feed on\nخاموش کردن: /feed off"
-            )
+            text, markup = self._settings_text_and_markup(chat_id)
+            await update.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
             return
         enabled = wants == "on"
         self.storage.set_feed(chat_id, enabled)
         if enabled:
             await update.message.reply_text(
-                "فید کلی روشن شد؛ همه چپترهای تازه منابع را می‌فرستم. "
-                "برای اینکه از الان شروع شود یک بار /check بزن."
+                "🔔 اعلان کارهای جدید روشن شد! هر کار جدیدی (چپتر ۱) بیاد خودم خبرت می‌کنم.",
+                reply_markup=MAIN_MENU,
             )
         else:
-            await update.message.reply_text("فید کلی خاموش شد. سری‌های دنبال‌شده همچنان می‌آیند.")
+            await update.message.reply_text(
+                "🔕 اعلان کارهای جدید خاموش شد. البته چپتر جدید کارهایی که فالو کردی همچنان برات میاد.",
+                reply_markup=MAIN_MENU,
+            )
 
-    async def cmd_check(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-        await update.message.reply_text("در حال بررسی منابع…")
+    async def _run_manual_check(self, chat_id: int, send_fn) -> None:
         try:
             report = await self.engine.check()
         except Exception as exc:  # pragma: no cover - defensive
             logger.exception("بررسی دستی شکست خورد")
-            await update.message.reply_text(f"بررسی ناموفق بود: {exc}")
+            await send_fn(f"❌ موقع بررسی خطا پیش اومد: {exc}")
             return
         await self._deliver(report)
-        chat_id = update.effective_chat.id
         mine = sum(1 for item in report.notifications if item.chat_id == chat_id)
-        summary = [
-            f"بررسی تمام شد: {fa(report.series_checked)} منبع/سری بررسی شد.",
-            f"اعلان تازه برای تو: {fa(mine)}",
-        ]
+        if mine:
+            summary = [
+                f"✅ چک تموم شد! <b>{fa(mine)}</b> خبر تازه برات فرستادم.",
+                f"({fa(report.series_checked)} منبع/کار بررسی شد)",
+            ]
+        else:
+            summary = [
+                f"✅ همه {fa(report.series_checked)} منبع و کارهات رو چک کردم؛ فعلاً خبر تازه‌ای نبود 👍",
+                f"نگران نباش، خودم {format_interval_fa(self.settings.interval_minutes)} دوباره چک می‌کنم.",
+            ]
         for error in report.errors[:3]:
             summary.append(f"⚠️ {esc(error)}")
-        await update.message.reply_text("\n".join(summary), parse_mode=ParseMode.HTML)
+        await send_fn("\n".join(summary))
+
+    async def cmd_check(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        status_msg = await update.message.reply_text("دارم همه سایت‌ها و کارهات رو چک می‌کنم، یه لحظه… 🔎")
+        await self._run_manual_check(
+            update.effective_chat.id,
+            lambda txt: status_msg.edit_text(txt, parse_mode=ParseMode.HTML),
+        )
+
+    # text buttons & direct link pasting ------------------------------------
+
+    async def on_text(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not update.message or not update.message.text:
+            return
+        text = update.message.text.strip()
+
+        if text == BTN_LIST:
+            await self.cmd_list(update, context)
+            return
+        if text == BTN_NEW:
+            await self.cmd_new(update, context)
+            return
+        if text == BTN_ADD:
+            await update.message.reply_text(
+                "➕ <b>اضافه کردن کار به لیستت</b>\n"
+                "━━━━━━━━━━━━━━\n"
+                "خیلی راحته! فقط لینک صفحه مانهوا رو همینجا بفرست.\n"
+                "حتی اگه ۱۰ تا لینک داری، همه‌شون رو تو یه پیام (خط به خط) بفرست تا یک‌جا برات فالو کنم 👍",
+                parse_mode=ParseMode.HTML,
+                reply_markup=MAIN_MENU,
+            )
+            return
+        if text == BTN_CHECK:
+            await self.cmd_check(update, context)
+            return
+        if text == BTN_SITES:
+            await self.cmd_sites(update, context)
+            return
+        if text == BTN_SETTINGS:
+            await self.cmd_settings(update, context)
+            return
+
+        urls = URL_RE.findall(text)
+        if urls:
+            chat_id = update.effective_chat.id
+            unique_urls = list(dict.fromkeys(urls))
+            wait_msg = await update.message.reply_text(
+                f"دارم {fa(len(unique_urls))} لینک رو بررسی و اضافه می‌کنم… ⏳"
+                if len(unique_urls) > 1
+                else "یه لحظه، دارم این لینک رو چک می‌کنم… ⏳"
+            )
+            results: list[str] = []
+            for url in unique_urls:
+                source_name = detect_source_from_url(url, self.sources)
+                if not source_name:
+                    results.append(f"❌ سایتش پشتیبانی نمیشه: {esc(_host(url) or url)}")
+                    continue
+                _, msg = await self._follow_single(chat_id, source_name, url)
+                results.append(msg)
+            await wait_msg.edit_text(
+                "\n\n".join(results)[:4000],
+                parse_mode=ParseMode.HTML,
+                disable_web_page_preview=True,
+            )
+            return
+
+        await update.message.reply_text(
+            "متوجه نشدم 😅 یا از دکمه‌های پایین استفاده کن، یا اگه می‌خوای کاری رو فالو کنی مستقیم لینکش رو بفرست.",
+            reply_markup=MAIN_MENU,
+        )
+
+    # inline button callbacks -----------------------------------------------
+
+    async def on_callback(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        query = update.callback_query
+        if not query or not query.data:
+            return
+        await query.answer()
+        chat_id = query.message.chat_id if query.message else update.effective_chat.id
+        data = query.data
+
+        if data in {"feed:on", "feed:off"}:
+            self.storage.set_feed(chat_id, data == "feed:on")
+            text, markup = self._settings_text_and_markup(chat_id)
+            await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
+            return
+
+        if data == "do:check":
+            await query.edit_message_text("دارم همه سایت‌ها و کارهات رو چک می‌کنم، یه لحظه… 🔎")
+            await self._run_manual_check(
+                chat_id,
+                lambda txt: query.edit_message_text(txt, parse_mode=ParseMode.HTML),
+            )
+            return
+
+        if data.startswith("flw:"):
+            token = data[4:]
+            series_key = self._action_keys.get(token)
+            if not series_key:
+                await query.message.reply_text("این دکمه قدیمی شده؛ لینک کار رو دوباره بفرست تا فالوش کنم.")
+                return
+            info = self.storage.series_info(series_key) or {}
+            added = self.storage.add_follow(chat_id, series_key)
+            title = info.get("title") or series_key
+            if added:
+                await query.message.reply_text(
+                    f"✅ «<b>{esc(title)}</b>» فالو شد! چپترهای بعدیش بیاد خبرت می‌کنم.",
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=MAIN_MENU,
+                )
+            else:
+                await query.message.reply_text(f"ℹ️ «{title}» از قبل تو لیستت هست.")
+            return
+
+        if data.startswith("unf:"):
+            token = data[4:]
+            series_key = self._action_keys.get(token)
+            if series_key and self.storage.remove_follow(chat_id, series_key):
+                text, markup = self._build_list_message(chat_id)
+                await query.edit_message_text(
+                    text,
+                    parse_mode=ParseMode.HTML,
+                    disable_web_page_preview=True,
+                    reply_markup=markup,
+                )
+            else:
+                await query.message.reply_text("این مورد قبلاً حذف شده یا پیدا نشد.")
 
     # run -------------------------------------------------------------------
 
     def run(self) -> None:
-        self.application.post_init = self.post_init
-        self.application.post_shutdown = self.post_shutdown
         self.application.run_polling(allowed_updates=Update.ALL_TYPES)
 
 

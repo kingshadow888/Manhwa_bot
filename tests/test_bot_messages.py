@@ -2,13 +2,17 @@ from __future__ import annotations
 
 from manhwa_bot.bot import (
     chapter_message,
+    detect_source_from_url,
     fa,
+    format_interval_fa,
     notification_message,
     parse_follow_args,
     series_reference,
 )
 from manhwa_bot.engine import ChatNotification
 from manhwa_bot.models import Chapter
+from manhwa_bot.sources.html_site import CssSiteSource, SiteConfig
+from manhwa_bot.sources.mangadex import MangaDexSource
 
 
 def chapter(label="12", series_title="Solo Leveling: Ragnarok", title=""):
@@ -75,3 +79,26 @@ def test_new_series_notification_shows_badge():
     )
     message = notification_message(notification)
     assert "🆕 کار جدید:" in message
+
+
+def test_detect_source_from_url_and_interval_formatting():
+    sources = {
+        "mangadex": MangaDexSource(None),
+        "asura": CssSiteSource(
+            None,
+            SiteConfig.from_dict(
+                {
+                    "name": "asura",
+                    "base_url": "https://asurascans.com",
+                    "latest_url": "https://asurascans.com/",
+                    "list_selector": "a",
+                }
+            ),
+        ),
+    }
+    assert detect_source_from_url("https://asurascans.com/comics/eleceed", sources) == "asura"
+    assert detect_source_from_url("https://www.asurascans.com/comics/eleceed", sources) == "asura"
+    assert detect_source_from_url("https://mangadex.org/title/abc", sources) == "mangadex"
+    assert detect_source_from_url("https://unknown.example/abc", sources) is None
+    assert format_interval_fa(360) == "هر ۶ ساعت یه بار"
+    assert format_interval_fa(15) == "هر ۱۵ دقیقه یه بار"

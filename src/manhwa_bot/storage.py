@@ -90,6 +90,19 @@ class StateStore:
             entry.setdefault("feed", False)
             return entry
 
+    def register_chat(self, chat_id: int, *, default_feed: bool = True) -> bool:
+        """Ensure chat exists on disk; returns True if this is a brand-new chat."""
+        with self._lock:
+            chats = self._data["chats"]
+            key = str(chat_id)
+            if isinstance(chats.get(key), dict):
+                chats[key].setdefault("follows", [])
+                chats[key].setdefault("feed", False)
+                return False
+            chats[key] = {"follows": [], "feed": bool(default_feed)}
+            self.save()
+            return True
+
     def all_chats(self) -> dict[str, dict[str, Any]]:
         with self._lock:
             return {key: dict(value) for key, value in self._data["chats"].items()}

@@ -21,6 +21,7 @@ class ChatNotification:
     series_title: str
     series_url: str
     is_new_series: bool = False
+    series_key: str = ""
 
 
 @dataclass
@@ -35,15 +36,31 @@ def split_series_key(series_key: str) -> tuple[str, str]:
     return source, series_id
 
 
-def is_first_chapter(chapter: Chapter) -> bool:
+def chapter_number(chapter: Chapter) -> float | None:
     label = (chapter.chapter_label or "").strip()
     if not label:
-        return False
+        return None
     try:
-        value = float(label)
+        return float(label)
     except ValueError:
+        return None
+
+
+def is_first_chapter(chapter: Chapter) -> bool:
+    value = chapter_number(chapter)
+    return value is not None and 0.0 <= value <= 1.0
+
+
+def max_chapter_number(chapters: list[Chapter]) -> float | None:
+    nums = [n for ch in chapters if (n := chapter_number(ch)) is not None]
+    return max(nums) if nums else None
+
+
+def looks_like_new_work(chapters: list[Chapter], *, max_chapter: float = 3.0) -> bool:
+    if not chapters or not any(is_first_chapter(ch) for ch in chapters):
         return False
-    return 0.0 <= value <= 1.0
+    highest = max_chapter_number(chapters)
+    return highest is not None and highest <= max_chapter
 
 
 class UpdateEngine:
@@ -119,7 +136,14 @@ class UpdateEngine:
             series_feed_chats = feed_targets.get(series_key, set())
             if series_feed_chats:
                 if self.settings.feed_new_series_only:
-                    if was_new_series and any(is_first_chapter(ch) for ch in new_chapters):
+                    if (
+                        was_new_series
+                        and looks_like_new_work(
+                            chapters, max_chapter=self.settings.new_series_max_chapter
+                        )
+                        and any(is_first_chapter(ch) for ch in new_chapters)
+                        and await self._verify_new_work(series_key, already_full=(series_key in followed))
+                    ):
                         chat_ids.update(series_feed_chats)
                 else:
                     chat_ids.update(series_feed_chats)
@@ -136,10 +160,36 @@ class UpdateEngine:
                         series_title=new_chapters[0].series_title,
                         series_url=series_url,
                         is_new_series=was_new_series,
+                        series_key=series_key,
                     )
                 )
 
         return report
+
+    async def _verify_new_work(self, series_key: str, *, already_full: bool) -> bool:
+        if already_full:
+            return True
+        source_name, series_id = split_series_key(series_key)
+        source = self.sources.get(source_name)
+        if source is None:
+            return True
+        try:
+            full_chapters = await source.series_chapters(series_id)
+        except Exception as exc:
+            logger.debug("بررسی تکمیلی کار جدید %s ناموفق بود: %s", series_key, exc)
+            return True
+        if not full_chapters:
+            return True
+        highest = max_chapter_number(full_chapters)
+        if highest is not None and highest > self.settings.new_series_max_chapter:
+            logger.info(
+                "رد شدن %s به‌عنوان کار جدید (حداکثر چپتر روی صفحه سری: %s)",
+                series_key,
+                highest,
+            )
+            self.storage.mark_seen(series_key, full_chapters)
+            return False
+        return True
 
     def _new_chapters(
         self, series_key: str, chapters: list[Chapter], *, allow_new_series: bool = False
