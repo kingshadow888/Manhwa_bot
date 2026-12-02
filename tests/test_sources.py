@@ -1,0 +1,88 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from manhwa_bot.sources.html_site import CssSiteSource, SiteConfig, parse_chapter_number
+from manhwa_bot.sources.mangadex import parse_chapter_payload, parse_id
+
+FIXTURES = Path(__file__).parent / "fixtures"
+
+
+class DummyFetcher:
+    def __init__(self, payload=None, text: str = "") -> None:
+        self.payload = payload
+        self.text = text
+        self.calls: list[tuple[str, dict | None]] = []
+
+    async def get_json(self, url, params=None):
+        self.calls.append((url, params))
+        return self.payload
+
+    async def get_text(self, url, params=None):
+        self.calls.append((url, params))
+        return self.text
+
+
+def asura_config() -> SiteConfig:
+    return SiteConfig.from_dict(
+        {
+            "name": "asura",
+            "base_url": "https://asuracomic.net",
+            "latest_url": "https://asuracomic.net/",
+            "list_selector": "a[href*='/chapter/']",
+            "chapter_url_regex": "/series/(?P<slug>[^/]+)/chapter/(?P<chapter>[^/]+)",
+        }
+    )
+
+
+def test_mangadex_payload_is_parsed_and_orphans_dropped():
+    payload = json.loads((FIXTURES / "mangadex_chapters.json").read_text())
+    chapters = parse_chapter_payload(payload)
+
+    assert [c.chapter_id for c in chapters] == [
+        "b1a1a1a1-1111-4111-8111-111111111111",
+        "e4d4d4d4-4444-4444-8444-444444444444",
+    ]
+    first = chapters[0]
+    assert first.series_title == "Solo Leveling: Ragnarok"
+    assert first.chapter_label == "45"
+    assert first.url == "https://mangadex.org/chapter/b1a1a1a1-1111-4111-8111-111111111111"
+    assert first.series_key == "mangadex:c2b2b2b2-2222-4222-8222-222222222222"
+    assert chapters[1].series_title == "Tower of God"
+
+
+def test_mangadex_id_is_extracted_from_url():
+    url = "https://mangadex.org/title/c2b2b2b2-2222-4222-8222-222222222222/solo-leveling"
+    assert parse_id(url) == "c2b2b2b2-2222-4222-8222-222222222222"
+    with pytest.raises(ValueError):
+        parse_id("no id here")
+
+
+def test_asura_html_is_parsed_without_duplicates():
+    html = (FIXTURES / "asura_latest.html").read_text()
+    source = CssSiteSource(DummyFetcher(), asura_config())
+
+    chapters = source.parse_chapters(html, "https://asuracomic.net/")
+
+    assert len(chapters) == 3
+    assert chapters[0].series_id == "solo-leveling-ragnarok"
+    assert chapters[0].chapter_label == "45"
+    assert chapters[0].series_title == "Solo Leveling Ragnarok"
+    assert chapters[0].url == "https://asuracomic.net/series/solo-leveling-ragnarok/chapter/45"
+    assert chapters[1].chapter_label == "12.5"
+    assert chapters[1].series_id == "tower-of-god"
+    assert chapters[2].chapter_label == "301"
+
+
+def test_chapter_number_extraction():
+    assert parse_chapter_number("Series Chapter 12.5") == "12.5"
+    assert parse_chapter_number("Series Chapter-7") == "7"
+    assert parse_chapter_number("no numbers") == ""
+
+
+def test_site_config_requires_core_keys():
+    with pytest.raises(ValueError):
+        SiteConfig.from_dict({"name": "half"})
