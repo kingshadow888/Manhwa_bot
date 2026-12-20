@@ -39,7 +39,7 @@ class Settings:
     sites_path: Path = PROJECT_ROOT / "sites.json"
     feed_enabled: bool = True
     feed_new_series_only: bool = True
-    new_series_max_chapter: float = 3.0
+    new_series_max_chapter: float = 10.0
     feed_sources: tuple[str, ...] = (
         "mangadex",
         "asura",
@@ -104,7 +104,7 @@ def load_settings(env_file: str | Path | None = ".env") -> Settings:
         sites_path=sites_path,
         feed_enabled=_as_bool(os.getenv("FEED_ENABLED"), True),
         feed_new_series_only=_as_bool(os.getenv("FEED_NEW_SERIES_ONLY"), True),
-        new_series_max_chapter=max(1.0, _as_float(os.getenv("NEW_SERIES_MAX_CHAPTER"), 3.0)),
+        new_series_max_chapter=max(1.0, _as_float(os.getenv("NEW_SERIES_MAX_CHAPTER"), 10.0)),
         feed_sources=feed_sources,
         mangadex_lang=(os.getenv("MANGADEX_LANG") or "en").strip(),
         max_chapters_per_series=max(10, _as_int(os.getenv("MAX_CHAPTERS_PER_SERIES"), 100)),

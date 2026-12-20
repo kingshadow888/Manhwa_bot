@@ -34,7 +34,7 @@ from manhwa_bot.engine import (
     ChatNotification,
     CheckReport,
     UpdateEngine,
-    looks_like_new_work,
+    looks_like_new_candidate,
     split_series_key,
 )
 from manhwa_bot.http import Fetcher, FetchError
@@ -862,6 +862,7 @@ class ManhwaBot:
         await update.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
 
     async def _scan_new_works_text(self) -> str:
+        max_ch = self.settings.new_series_max_chapter
         found_sections: list[str] = []
         for source_name in self.settings.feed_sources:
             source = self.sources.get(source_name)
@@ -876,9 +877,7 @@ class ManhwaBot:
                 by_series.setdefault(ch.series_key, []).append(ch)
             new_works: list[Chapter] = []
             for series_chapters in by_series.values():
-                if looks_like_new_work(
-                    series_chapters, max_chapter=self.settings.new_series_max_chapter
-                ):
+                if looks_like_new_candidate(series_chapters, max_chapter=max_ch):
                     new_works.append(series_chapters[0])
             if new_works:
                 lines = [f"🔹 <b>{esc(source_name)}</b>"]
@@ -888,15 +887,16 @@ class ManhwaBot:
                     lines.append(f'◦ <a href="{link}">{esc(ch.series_title)}</a> — چپتر {label}')
                 found_sections.append("\n".join(lines))
 
+        max_fa = fa(int(max_ch) if max_ch.is_integer() else max_ch)
         if not found_sections:
             return (
                 "❄️ <b>کارهای جدید</b>\n"
                 f"{COOL_LINE}\n"
-                "الان تو صفحه اول سایت‌ها کار جدیدی با چپتر ۱ تا ۳ پیدا نکردم.\n"
+                f"الان تو صفحه اول سایت‌ها کار تازه‌ای (تا چپتر {max_fa}) پیدا نکردم.\n"
                 "خودم سر وقت خودکار دوباره چک می‌کنم."
             )
 
-        header = f"❄️ <b>کارهای جدید روی سایت‌ها (چپتر ۱ تا ۳)</b>\n{COOL_LINE}\n\n"
+        header = f"❄️ <b>کارهای جدید روی سایت‌ها (تا چپتر {max_fa})</b>\n{COOL_LINE}\n\n"
         body = "\n\n".join(found_sections)
         return (header + body)[:4000]
 

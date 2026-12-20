@@ -275,3 +275,30 @@ def test_engine_prefers_stored_title_over_whatsapp_and_persists_downloads(tmp_pa
     storage.save_download("tok1", {"source": "fake", "url": bad_ch.url, "title": "Real Stored Name", "label": "69"})
     reloaded = StateStore(tmp_path / "state.json")
     assert reloaded.get_download("tok1")["label"] == "69"
+
+
+def test_mass_release_and_homepage_without_chapter_1_are_detected(tmp_path):
+    source = FakeSource(
+        latest=[chapter("20", series_id="existing")],
+        per_series={
+            "s-mass": [chapter(str(i), chapter_id=f"m-{i}", series_id="s-mass") for i in range(6, 0, -1)],
+            "s-late-start": [chapter(str(i), chapter_id=f"l-{i}", series_id="s-late-start") for i in range(8, 4, -1)],
+        },
+    )
+    storage, engine = build(tmp_path, source, feed_new_series_only=True)
+    storage.set_feed(111, True)
+    assert asyncio.run(engine.check()).notifications == []
+
+    # s-mass only shows ch 4,5,6 on homepage, but series page confirms ch 1..6 -> announced!
+    # s-late-start shows ch 6,7,8 on homepage, and series page starts at ch 5 -> NOT announced!
+    source.latest = [
+        chapter("6", chapter_id="m-6", series_id="s-mass"),
+        chapter("5", chapter_id="m-5", series_id="s-mass"),
+        chapter("4", chapter_id="m-4", series_id="s-mass"),
+        chapter("8", chapter_id="l-8", series_id="s-late-start"),
+        chapter("7", chapter_id="l-7", series_id="s-late-start"),
+        chapter("20", series_id="existing"),
+    ]
+    report = asyncio.run(engine.check())
+    assert [n.series_key for n in report.notifications] == ["fake:s-mass"]
+    assert report.notifications[0].is_new_series is True

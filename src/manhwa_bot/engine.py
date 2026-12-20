@@ -77,16 +77,36 @@ def is_first_chapter(chapter: Chapter) -> bool:
     return value is not None and 0.0 <= value <= 1.0
 
 
+def min_chapter_number(chapters: list[Chapter]) -> float | None:
+    nums = [n for ch in chapters if (n := chapter_number(ch)) is not None]
+    return min(nums) if nums else None
+
+
 def max_chapter_number(chapters: list[Chapter]) -> float | None:
     nums = [n for ch in chapters if (n := chapter_number(ch)) is not None]
     return max(nums) if nums else None
 
 
-def looks_like_new_work(chapters: list[Chapter], *, max_chapter: float = 3.0) -> bool:
-    if not chapters or not any(is_first_chapter(ch) for ch in chapters):
+def looks_like_new_candidate(chapters: list[Chapter], *, max_chapter: float = 10.0) -> bool:
+    """Homepage candidate check: allows mass-releases and cards hiding chapter 1."""
+    if not chapters:
         return False
     highest = max_chapter_number(chapters)
-    return highest is not None and highest <= max_chapter
+    return highest is not None and 0.0 <= highest <= max_chapter
+
+
+def looks_like_new_work(chapters: list[Chapter], *, max_chapter: float = 10.0) -> bool:
+    """Full series-page check: low starting chapter (<= 2) and total chapters <= max_chapter."""
+    if not chapters:
+        return False
+    lowest = min_chapter_number(chapters)
+    highest = max_chapter_number(chapters)
+    return (
+        lowest is not None
+        and highest is not None
+        and 0.0 <= lowest <= 2.0
+        and highest <= max_chapter
+    )
 
 
 class UpdateEngine:
@@ -165,11 +185,14 @@ class UpdateEngine:
                 if self.settings.feed_new_series_only:
                     if (
                         was_new_series
-                        and looks_like_new_work(
+                        and looks_like_new_candidate(
                             chapters, max_chapter=self.settings.new_series_max_chapter
                         )
-                        and any(is_first_chapter(ch) for ch in new_chapters)
-                        and await self._verify_new_work(series_key, already_full=(series_key in followed))
+                        and await self._verify_new_work(
+                            series_key,
+                            already_full=(series_key in followed),
+                            homepage_chapters=chapters,
+                        )
                     ):
                         chat_ids.update(series_feed_chats)
                 else:
@@ -197,7 +220,13 @@ class UpdateEngine:
 
         return report
 
-    async def _verify_new_work(self, series_key: str, *, already_full: bool) -> bool:
+    async def _verify_new_work(
+        self,
+        series_key: str,
+        *,
+        already_full: bool,
+        homepage_chapters: list[Chapter] | None = None,
+    ) -> bool:
         if already_full:
             return True
         source_name, series_id = split_series_key(series_key)
@@ -208,15 +237,25 @@ class UpdateEngine:
             full_chapters = await source.series_chapters(series_id)
         except Exception as exc:
             logger.debug("بررسی تکمیلی کار جدید %s ناموفق بود: %s", series_key, exc)
-            return True
+            # Without the full series page, only accept if chapter 0/1 is visibly present
+            return any(is_first_chapter(ch) for ch in (homepage_chapters or []))
         if not full_chapters:
-            return True
+            return any(is_first_chapter(ch) for ch in (homepage_chapters or []))
         highest = max_chapter_number(full_chapters)
+        lowest = min_chapter_number(full_chapters)
         if highest is not None and highest > self.settings.new_series_max_chapter:
             logger.info(
                 "رد شدن %s به‌عنوان کار جدید (حداکثر چپتر روی صفحه سری: %s)",
                 series_key,
                 highest,
+            )
+            self.storage.mark_seen(series_key, full_chapters)
+            return False
+        if lowest is not None and lowest > 2.0:
+            logger.info(
+                "رد شدن %s به‌عنوان کار جدید (شروع از چپتر %s)",
+                series_key,
+                lowest,
             )
             self.storage.mark_seen(series_key, full_chapters)
             return False
