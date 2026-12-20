@@ -6,7 +6,10 @@ import hashlib
 import html
 import logging
 import re
+import shutil
+from datetime import datetime, timedelta, timezone, tzinfo
 from urllib.parse import urlparse
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from telegram import (
     BotCommand,
@@ -26,6 +29,7 @@ from telegram.ext import (
 )
 
 from manhwa_bot.config import Settings, load_settings
+from manhwa_bot.downloader import DownloadError, download_chapter_zip
 from manhwa_bot.engine import (
     ChatNotification,
     CheckReport,
@@ -69,11 +73,50 @@ def esc(value: str | None) -> str:
     return html.escape(value or "", quote=False)
 
 
-def format_interval_fa(minutes: int) -> str:
+def format_interval_fa(minutes: int, align_hour: int | None = None) -> str:
     if minutes >= 60 and minutes % 60 == 0:
         hours = minutes // 60
-        return f"هر {fa(hours)} ساعت یه بار"
-    return f"هر {fa(minutes)} دقیقه یه بار"
+        base = f"هر {fa(hours)} ساعت یه بار"
+    else:
+        base = f"هر {fa(minutes)} دقیقه یه بار"
+    if align_hour is not None and minutes >= 60 and minutes % 60 == 0:
+        hours = minutes // 60
+        if hours == 2:
+            parity = "زوج (۰۰:۰۰، ۰۲:۰۰، ...)" if align_hour % 2 == 0 else "فرد (۰۱:۰۰، ۰۳:۰۰، ...)"
+            return f"{base} (رأس ساعت‌های {parity})"
+        return f"{base} (شروع از ساعت {fa(f'{align_hour:02d}:00')})"
+    return base
+
+
+def resolve_timezone(tz_name: str) -> tzinfo:
+    if tz_name:
+        try:
+            return ZoneInfo(tz_name)
+        except (ZoneInfoNotFoundError, KeyError, ValueError):
+            if tz_name.lower() == "asia/tehran":
+                return timezone(timedelta(hours=3, minutes=30), name="IRST")
+    return datetime.now().astimezone().tzinfo or timezone.utc
+
+
+def seconds_until_next_aligned_run(
+    interval_minutes: int,
+    align_hour: int | None = 0,
+    tz: tzinfo | None = None,
+    now: datetime | None = None,
+) -> float:
+    """Return seconds until the next aligned tick strictly after `now`."""
+    if align_hour is None or interval_minutes <= 0:
+        return 30.0
+    tz = tz or timezone.utc
+    current = (now or datetime.now(tz)).astimezone(tz)
+    anchor = current.replace(hour=align_hour % 24, minute=0, second=0, microsecond=0)
+    step = timedelta(minutes=interval_minutes)
+    while anchor >= current:
+        anchor -= step
+    next_tick = anchor
+    while next_tick <= current:
+        next_tick += step
+    return max(10.0, (next_tick - current).total_seconds())
 
 
 def _host(url: str) -> str:
@@ -98,10 +141,15 @@ def detect_source_from_url(url: str, sources: dict[str, Source]) -> str | None:
 
 
 def chapter_message(
-    chapter: Chapter, series_url: str = "", *, is_new_series: bool = False
+    chapter: Chapter,
+    series_url: str = "",
+    *,
+    is_new_series: bool = False,
+    series_title_override: str = "",
 ) -> str:
     prefix = "🆕 کار جدید: " if is_new_series else "📖 "
-    heading = f"{prefix}<b>{esc(chapter.series_title)}</b>"
+    display_title = series_title_override or chapter.series_title
+    heading = f"{prefix}<b>{esc(display_title)}</b>"
     label = chapter.chapter_label or "?"
     lines = [
         heading,
@@ -114,7 +162,7 @@ def chapter_message(
         extra_title
         and len(extra_title) > 2
         and not extra_title.lower().startswith("chapter")
-        and extra_title.lower() != chapter.series_title.lower()
+        and extra_title.lower() != display_title.lower()
     ):
         lines.append(f"📝 عنوان: {esc(extra_title)}")
     lines.append(f'🔗 <a href="{html.escape(chapter.url, quote=True)}">خواندن چپتر</a>')
@@ -129,6 +177,7 @@ def notification_message(notification: ChatNotification) -> str:
             notification.chapters[0],
             notification.series_url,
             is_new_series=notification.is_new_series,
+            series_title_override=notification.series_title,
         )
     prefix = "🆕 کار جدید: " if notification.is_new_series else "📚 "
     source_name = notification.chapters[0].source if notification.chapters else ""
@@ -187,6 +236,7 @@ class ManhwaBot:
         )
         self.engine = UpdateEngine(self.storage, self.sources, settings)
         self._action_keys: dict[str, str] = {}
+        self._active_downloads: set[tuple[int, str]] = set()
         self.application = (
             Application.builder()
             .token(settings.bot_token)
@@ -201,6 +251,19 @@ class ManhwaBot:
     def _register_action_key(self, series_key: str) -> str:
         token = _key_token(series_key)
         self._action_keys[token] = series_key
+        return token
+
+    def _register_download_target(self, chapter: Chapter, series_title: str) -> str:
+        token = _key_token(f"{chapter.source}:{chapter.url}")
+        self.storage.save_download(
+            token,
+            {
+                "source": chapter.source,
+                "url": chapter.url,
+                "title": series_title or chapter.series_title,
+                "label": chapter.chapter_label or "?",
+            },
+        )
         return token
 
     def _source_label(self, name: str) -> str:
@@ -220,6 +283,28 @@ class ManhwaBot:
             link_row.append(InlineKeyboardButton("📌 صفحه کار", url=notification.series_url))
         if link_row:
             rows.append(link_row)
+
+        if len(notification.chapters) == 1 and notification.chapters[0].url:
+            tok = self._register_download_target(
+                notification.chapters[0], notification.series_title
+            )
+            rows.append(
+                [InlineKeyboardButton("📥 دانلود زیپ چپتر", callback_data=f"dl:{tok}")]
+            )
+        elif len(notification.chapters) > 1:
+            dl_row: list[InlineKeyboardButton] = []
+            for ch in notification.chapters[:5]:
+                if not ch.url:
+                    continue
+                tok = self._register_download_target(ch, notification.series_title)
+                lbl = fa(ch.chapter_label or "?")
+                dl_row.append(InlineKeyboardButton(f"📥 چپتر {lbl}", callback_data=f"dl:{tok}"))
+                if len(dl_row) == 3:
+                    rows.append(dl_row)
+                    dl_row = []
+            if dl_row:
+                rows.append(dl_row)
+
         if (
             notification.is_new_series
             and notification.series_key
@@ -235,7 +320,9 @@ class ManhwaBot:
         chat = self.storage.chat(chat_id)
         feed_on = bool(chat.get("feed"))
         follows_count = len(chat.get("follows", []))
-        interval_txt = format_interval_fa(self.settings.interval_minutes)
+        interval_txt = format_interval_fa(
+            self.settings.interval_minutes, self.settings.check_align_hour
+        )
         feed_badge = "🟢 روشن" if feed_on else "🔴 خاموش"
         mode_txt = "فقط کارهای جدید (چپتر ۱)" if self.settings.feed_new_series_only else "همه چپترهای جدید"
         text = (
@@ -299,10 +386,19 @@ class ManhwaBot:
             ]
         )
         interval = self.settings.interval_minutes * 60
-        application.job_queue.run_repeating(
-            self._scheduled_check, interval=interval, first=30, name="chapter-check"
+        tz = resolve_timezone(self.settings.check_timezone)
+        first_delay = seconds_until_next_aligned_run(
+            self.settings.interval_minutes, self.settings.check_align_hour, tz=tz
         )
-        logger.info("بررسی خودکار هر %s دقیقه اجرا می‌شود", self.settings.interval_minutes)
+        next_at = datetime.now(tz) + timedelta(seconds=first_delay)
+        application.job_queue.run_repeating(
+            self._scheduled_check, interval=interval, first=first_delay, name="chapter-check"
+        )
+        logger.info(
+            "بررسی خودکار هر %s دقیقه اجرا می‌شود (بررسی بعدی: %s)",
+            self.settings.interval_minutes,
+            next_at.strftime("%Y-%m-%d %H:%M %Z"),
+        )
 
     async def post_shutdown(self, application: Application) -> None:
         await self.fetcher.close()
@@ -376,7 +472,9 @@ class ManhwaBot:
         self.storage.register_chat(chat_id, default_feed=True)
         chat = self.storage.chat(chat_id)
         feed_state = "🟢 روشن" if chat.get("feed") else "🔴 خاموش"
-        interval_txt = format_interval_fa(self.settings.interval_minutes)
+        interval_txt = format_interval_fa(
+            self.settings.interval_minutes, self.settings.check_align_hour
+        )
         text = (
             "سلام! 👋 خوش اومدی.\n\n"
             "خیالت راحت باشه، لازم نیست خودت مدام سایت‌ها رو چک کنی:\n"
@@ -393,7 +491,9 @@ class ManhwaBot:
         )
 
     async def cmd_help(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-        interval_txt = format_interval_fa(self.settings.interval_minutes)
+        interval_txt = format_interval_fa(
+            self.settings.interval_minutes, self.settings.check_align_hour
+        )
         text = (
             "📌 <b>راهنمای سریع</b>\n"
             "━━━━━━━━━━━━━━\n"
@@ -402,8 +502,9 @@ class ManhwaBot:
             "یا از دستور <code>/follow لینک</code> استفاده کن.\n"
             f"• <b>{BTN_LIST}:</b> دیدن و حذف کارهایی که فالو کردی.\n"
             f"• <b>{BTN_NEW}:</b> نشون دادن کارهای جدیدی (چپتر ۱) که الان رو سایت‌ها هستن.\n"
-            f"• <b>{BTN_CHECK}:</b> اگه خواستی خارج از نوبت ۶ ساعته همین الان چک کنم.\n"
+            f"• <b>{BTN_CHECK}:</b> اگه خواستی خارج از نوبت همین الان چک کنم.\n"
             f"• <b>{BTN_SETTINGS}:</b> روشن/خاموش کردن اعلان کارهای جدید.\n"
+            "• <b>📥 دانلود زیپ:</b> زیر پیام چپتر جدید روی دکمه دانلود بزن تا فایل زیپش رو برات بفرستم.\n"
             "• <code>/latest نام_سایت</code>: دیدن آخرین چپترهای یک سایت خاص."
         )
         await update.message.reply_text(
@@ -791,6 +892,68 @@ class ManhwaBot:
                 )
             else:
                 await query.message.reply_text(f"ℹ️ «{title}» از قبل تو لیستت هست.")
+            return
+
+        if data.startswith("dl:"):
+            token = data[3:]
+            target = self.storage.get_download(token)
+            if not target:
+                await query.message.reply_text("اطلاعات دانلود این چپتر دیگه موجود نیست.")
+                return
+            lock_key = (chat_id, token)
+            if lock_key in self._active_downloads:
+                await query.message.reply_text("این چپتر همین الان در حال دانلوده، یه لحظه صبر کن ⏳")
+                return
+            self._active_downloads.add(lock_key)
+            source_name = target.get("source", "")
+            chapter_url = target.get("url", "")
+            series_title = target.get("title", "chapter")
+            chapter_label = target.get("label", "?")
+            source = self.sources.get(source_name)
+            base_url = source.config.base_url if isinstance(source, CssSiteSource) else ""
+            status_msg = await query.message.reply_text(
+                f"⏳ دارم «<b>{esc(series_title)}</b>» چپتر {esc(fa(chapter_label))} رو دانلود و زیپ می‌کنم…",
+                parse_mode=ParseMode.HTML,
+            )
+            temp_dir = None
+            try:
+                temp_dir, parts, page_count = await download_chapter_zip(
+                    self.fetcher,
+                    source_name,
+                    chapter_url,
+                    series_title,
+                    chapter_label,
+                    base_url=base_url,
+                )
+                total_parts = len(parts)
+                for idx, (filename, zip_path) in enumerate(parts, start=1):
+                    part_txt = f" (بخش {fa(idx)}/{fa(total_parts)})" if total_parts > 1 else ""
+                    caption = (
+                        f"📦 <b>{esc(series_title)}</b> — چپتر {esc(fa(chapter_label))}{part_txt}\n"
+                        f"🖼 {fa(page_count)} صفحه"
+                    )
+                    with zip_path.open("rb") as fh:
+                        await query.message.reply_document(
+                            document=fh,
+                            filename=filename,
+                            caption=caption,
+                            parse_mode=ParseMode.HTML,
+                            read_timeout=120,
+                            write_timeout=120,
+                        )
+                await status_msg.delete()
+            except DownloadError as exc:
+                await status_msg.edit_text(f"❌ {esc(str(exc))}", parse_mode=ParseMode.HTML)
+            except Exception as exc:  # pragma: no cover - network dependent
+                logger.exception("دانلود زیپ ناموفق بود")
+                await status_msg.edit_text(
+                    f"❌ موقع دانلود/ارسال زیپ خطا پیش اومد: {esc(str(exc))}",
+                    parse_mode=ParseMode.HTML,
+                )
+            finally:
+                self._active_downloads.discard(lock_key)
+                if temp_dir is not None:
+                    shutil.rmtree(temp_dir, ignore_errors=True)
             return
 
         if data.startswith("unf:"):

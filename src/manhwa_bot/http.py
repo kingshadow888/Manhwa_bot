@@ -60,6 +60,16 @@ class Fetcher:
         except ValueError as exc:
             raise FetchError(f"پاسخ JSON نامعتبر از {url}") from exc
 
+    async def get_bytes(
+        self,
+        url: str,
+        params: dict[str, Any] | None = None,
+        headers: dict[str, str] | None = None,
+    ) -> tuple[bytes, str]:
+        response = await self._request(url, params, headers)
+        content_type = response.headers.get("content-type", "")
+        return response.content, content_type
+
     async def _request(
         self,
         url: str,

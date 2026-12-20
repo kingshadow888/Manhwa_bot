@@ -15,10 +15,11 @@ logger = logging.getLogger(__name__)
 
 MAX_SEEN_PER_SERIES = 500
 MAX_SEEN_FEED_SOURCE = 2000
+MAX_DOWNLOAD_TARGETS = 500
 
 
 def empty_state() -> dict[str, Any]:
-    return {"version": 1, "chats": {}, "series": {}, "seen": {}}
+    return {"version": 1, "chats": {}, "series": {}, "seen": {}, "downloads": {}}
 
 
 def infer_series_url(chapter: Chapter) -> str:
@@ -204,7 +205,24 @@ class StateStore:
             info["seen"] = seen[:limit]
             if chapters:
                 newest = chapters[0]
-                info["title"] = newest.series_title or info.get("title", "")
+                existing_title = str(info.get("title", "")).strip()
+                new_title = (newest.series_title or "").strip()
+                if new_title and new_title.lower() not in {
+                    "whatsapp",
+                    "facebook",
+                    "twitter",
+                    "telegram",
+                    "pinterest",
+                    "new",
+                    "read",
+                    "latest",
+                    "info",
+                    "bookmark",
+                    "javascript required",
+                }:
+                    info["title"] = new_title
+                elif not existing_title:
+                    info["title"] = new_title
                 info["last"] = newest.chapter_label or info.get("last", "")
                 if not info.get("url"):
                     inferred = infer_series_url(newest)
@@ -232,3 +250,26 @@ class StateStore:
                     existing.add(chapter.chapter_id)
             self._data["seen"][source] = seen[:limit]
             self.save()
+
+    # download button targets ------------------------------------------------
+
+    def save_download(
+        self,
+        token: str,
+        payload: dict[str, str],
+        *,
+        limit: int = MAX_DOWNLOAD_TARGETS,
+    ) -> None:
+        with self._lock:
+            downloads = self._data.setdefault("downloads", {})
+            downloads.pop(token, None)
+            downloads[token] = dict(payload)
+            while len(downloads) > limit:
+                oldest = next(iter(downloads))
+                downloads.pop(oldest, None)
+            self.save()
+
+    def get_download(self, token: str) -> dict[str, str] | None:
+        with self._lock:
+            entry = self._data.get("downloads", {}).get(token)
+            return dict(entry) if isinstance(entry, dict) else None

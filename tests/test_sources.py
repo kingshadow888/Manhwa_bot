@@ -109,3 +109,53 @@ def test_series_page_ignores_noscript_and_share_links():
     assert len(chapters) == 1
     assert chapters[0].series_title == "Real Manhwa Title"
     assert chapters[0].chapter_label == "44"
+
+
+def test_series_page_skips_generic_h1_and_extracts_script_chapters():
+    import asyncio
+
+    html = """
+    <html>
+      <head><meta property="og:title" content="Proper Series Name" /></head>
+      <body>
+        <h1>WhatsApp</h1>
+        <a href="/series/my-manhwa/chapter-1">Chapter 1</a>
+        <a href="/series/other-series/chapter-99">Chapter 99</a>
+        <script>
+          initialChapters:[{id:1,slug:"chapter-106",number:106,title:"Finale",chapterStatus:"PUBLIC"}]
+        </script>
+      </body>
+    </html>
+    """
+    cfg = SiteConfig.from_dict(
+        {
+            "name": "vortexscans",
+            "label": "Vortex Scans",
+            "base_url": "https://vortexscans.org",
+            "latest_url": "https://vortexscans.org/",
+            "list_selector": "a[href*='/chapter-']",
+            "chapter_url_regex": "/series/(?P<slug>[^/]+)/chapter-(?P<chapter>[0-9]+(?:\\.[0-9]+)?)",
+        }
+    )
+    assert cfg.extra["label"] == "Vortex Scans"
+    source = CssSiteSource(DummyFetcher(text=html), cfg)
+    chapters = asyncio.run(source.series_chapters("my-manhwa"))
+    assert [c.chapter_label for c in chapters] == ["106", "1"]
+    assert all(c.series_title == "Proper Series Name" for c in chapters)
+    assert all(c.series_id == "my-manhwa" for c in chapters)
+
+
+def test_series_page_does_not_return_unrelated_sidebar_chapters():
+    import asyncio
+
+    html = """
+    <html>
+      <body>
+        <h1>Empty Series</h1>
+        <a href="/series/sidebar-a/chapter-50">Ch 50</a>
+        <a href="/series/sidebar-b/chapter-12">Ch 12</a>
+      </body>
+    </html>
+    """
+    source = CssSiteSource(DummyFetcher(text=html), asura_config())
+    assert asyncio.run(source.series_chapters("empty-series")) == []

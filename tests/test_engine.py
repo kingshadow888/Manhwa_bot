@@ -241,3 +241,37 @@ def test_mangadex_series_url_is_preserved_after_mark_seen(tmp_path):
     )
     storage.mark_seen(series_key, [ch])
     assert storage.series_info(series_key)["url"] == expected_url
+
+
+def test_engine_prefers_stored_title_over_whatsapp_and_persists_downloads(tmp_path):
+    bad_ch = Chapter(
+        source="fake",
+        series_id="s-bad",
+        series_title="WhatsApp",
+        chapter_id="ch-69",
+        chapter_label="69",
+        title="",
+        url="https://fake.example/series/s-bad/chapter/69",
+    )
+    old_ch = Chapter(
+        source="fake",
+        series_id="s-bad",
+        series_title="Real Stored Name",
+        chapter_id="ch-68",
+        chapter_label="68",
+        title="",
+        url="https://fake.example/series/s-bad/chapter/68",
+    )
+    source = FakeSource(per_series={"s-bad": [old_ch]})
+    storage, engine = build(tmp_path, source, feed_enabled=False)
+    storage.add_follow(555, "fake:s-bad")
+    asyncio.run(engine.check())
+
+    source.per_series["s-bad"] = [bad_ch, old_ch]
+    report = asyncio.run(engine.check())
+    assert len(report.notifications) == 1
+    assert report.notifications[0].series_title == "Real Stored Name"
+
+    storage.save_download("tok1", {"source": "fake", "url": bad_ch.url, "title": "Real Stored Name", "label": "69"})
+    reloaded = StateStore(tmp_path / "state.json")
+    assert reloaded.get_download("tok1")["label"] == "69"

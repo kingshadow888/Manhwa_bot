@@ -48,6 +48,25 @@ class SiteConfig:
             referer=bool(data.get("referer", True)),
             warmup=bool(data.get("warmup", True)),
             enabled=bool(data.get("enabled", True)),
+            extra={
+                k: v
+                for k, v in data.items()
+                if k
+                not in {
+                    "name",
+                    "base_url",
+                    "latest_url",
+                    "list_selector",
+                    "chapter_regex",
+                    "chapter_url_regex",
+                    "series_url_regex",
+                    "series_url_template",
+                    "title_suffix",
+                    "referer",
+                    "warmup",
+                    "enabled",
+                }
+            },
         )
 
     def series_url(self, slug: str) -> str:
@@ -170,22 +189,27 @@ class CssSiteSource(Source):
                 break
         return slug, label, False
 
-    @staticmethod
-    def _page_title(soup: BeautifulSoup) -> str:
+    @classmethod
+    def _page_title(cls, soup: BeautifulSoup) -> str:
         for node in soup.find_all("h1"):
             if node.find_parent("noscript") is not None:
                 continue
             text = re.sub(r"\s+", " ", node.get_text(" ", strip=True)).strip()
-            if text:
+            if text and text.lower() not in cls._GENERIC_ANCHOR_TEXTS:
                 return text
         og = soup.find("meta", property="og:title")
         if og and og.get("content"):
             text = re.sub(r"\s+", " ", str(og["content"])).strip()
-            if text:
+            if text and text.lower() not in cls._GENERIC_ANCHOR_TEXTS:
                 return text
         if soup.title and soup.title.string:
             return soup.title.string
         return ""
+
+    _SCRIPT_CHAPTER_RE = re.compile(
+        r'slug\s*:\s*["\'](chapter-([0-9]+(?:\.[0-9]+)?))["\']\s*,\s*number\s*:\s*([0-9]+(?:\.[0-9]+)?)',
+        re.IGNORECASE,
+    )
 
     _GENERIC_ANCHOR_TEXTS = frozenset(
         {
@@ -301,6 +325,33 @@ class CssSiteSource(Source):
         html = await self._fetch(self.config.latest_url)
         return self.parse_chapters(html, self.config.latest_url)
 
+    def _extract_script_chapters(
+        self, html: str, series_id: str, title: str
+    ) -> list[Chapter]:
+        """Extract chapter entries embedded in JS payloads (e.g. Vortex/Hive initialChapters)."""
+        if "initialChapters" not in html and "chapterStatus" not in html:
+            return []
+        series_base = self.config.series_url(series_id).rstrip("/")
+        found: list[Chapter] = []
+        seen_labels: set[str] = set()
+        for slug, _slug_num, num in self._SCRIPT_CHAPTER_RE.findall(html):
+            if num in seen_labels:
+                continue
+            seen_labels.add(num)
+            url = f"{series_base}/{slug}"
+            found.append(
+                Chapter(
+                    source=self.name,
+                    series_id=series_id,
+                    series_title=title,
+                    chapter_id=url,
+                    chapter_label=num,
+                    title="",
+                    url=url,
+                )
+            )
+        return found
+
     async def series_chapters(self, series_id: str) -> list[Chapter]:
         url = self.config.series_url(series_id)
         html = await self._fetch(url)
@@ -310,10 +361,23 @@ class CssSiteSource(Source):
         matching = [ch for ch in chapters if ch.series_id.lower() == series_id.lower()]
         if matching:
             chapters = matching
+        elif chapters:
+            distinct_ids = {ch.series_id.lower() for ch in chapters}
+            # Only accept unmatched chapters if the whole page clearly belongs to one redirected series
+            chapters = chapters if len(distinct_ids) == 1 else []
+        script_chapters = self._extract_script_chapters(html, series_id, title)
+        if script_chapters:
+            existing_labels = {ch.chapter_label for ch in chapters}
+            existing_ids = {ch.chapter_id for ch in chapters}
+            for sc in script_chapters:
+                if sc.chapter_id not in existing_ids and sc.chapter_label not in existing_labels:
+                    chapters.append(sc)
+                    existing_ids.add(sc.chapter_id)
+                    existing_labels.add(sc.chapter_label)
         return sorted(chapters, key=_chapter_sort_key, reverse=True)
 
     async def resolve_series(self, reference: str) -> Series:
-        raw = reference.strip().rstrip("/")
+        raw = reference.strip().split("#", 1)[0].split("?", 1)[0].rstrip("/")
         slug = ""
         for pattern in (self.config.chapter_url_regex, self.config.series_url_regex):
             if pattern:

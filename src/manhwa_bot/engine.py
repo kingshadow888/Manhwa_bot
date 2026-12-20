@@ -12,6 +12,32 @@ from manhwa_bot.storage import StateStore, infer_series_url
 logger = logging.getLogger(__name__)
 
 MAX_NOTIFICATIONS_PER_SERIES = 5
+_BAD_SERIES_TITLES = frozenset(
+    {
+        "",
+        "whatsapp",
+        "facebook",
+        "twitter",
+        "telegram",
+        "pinterest",
+        "new",
+        "read",
+        "latest",
+        "info",
+        "bookmark",
+        "javascript required",
+    }
+)
+
+
+def _pick_series_title(primary: str, stored: str, series_id: str) -> str:
+    p = (primary or "").strip()
+    s = (stored or "").strip()
+    if p and p.lower() not in _BAD_SERIES_TITLES:
+        return p
+    if s and s.lower() not in _BAD_SERIES_TITLES:
+        return s
+    return p or s or series_id.replace("-", " ").title()
 
 
 @dataclass
@@ -114,7 +140,8 @@ class UpdateEngine:
             report.series_checked += 1
             if not chapters:
                 continue
-            title = chapters[0].series_title or info.get("title", series_id)
+            raw_title = chapters[0].series_title
+            title = _pick_series_title(raw_title, info.get("title", ""), series_id)
             self.storage.remember_series(series_key, title, info.get("url", ""), source_name)
             batches[series_key] = chapters
             follow_targets.setdefault(series_key, set()).update(
@@ -151,13 +178,17 @@ class UpdateEngine:
             if not chat_ids:
                 continue
             info = self.storage.series_info(series_key) or {}
+            _, series_id = split_series_key(series_key)
             series_url = info.get("url") or self._series_url(new_chapters[0])
+            series_title = _pick_series_title(
+                new_chapters[0].series_title, info.get("title", ""), series_id
+            )
             for chat_id in sorted(chat_ids):
                 report.notifications.append(
                     ChatNotification(
                         chat_id=chat_id,
                         chapters=new_chapters[:MAX_NOTIFICATIONS_PER_SERIES],
-                        series_title=new_chapters[0].series_title,
+                        series_title=series_title,
                         series_url=series_url,
                         is_new_series=was_new_series,
                         series_key=series_key,

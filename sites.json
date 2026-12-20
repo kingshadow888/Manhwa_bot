@@ -30,7 +30,7 @@
     },
     {
       "name": "hijala",
-      "label": "Hijala Scans",
+      "label": "Hijala Scans (سایت تعطیل شده - 503)",
       "base_url": "https://en-hijala.com",
       "latest_url": "https://en-hijala.com/",
       "list_selector": "a[href*='/chapter-']",
@@ -40,7 +40,7 @@
       "title_suffix": "- Hijala",
       "referer": true,
       "warmup": false,
-      "enabled": true
+      "enabled": false
     },
     {
       "name": "hivetoons",
@@ -132,6 +132,22 @@
       "label": "Comix.to (مسدود توسط Cloudflare 403)",
       "base_url": "https://comix.to",
       "latest_url": "https://comix.to/",
+      "list_selector": "a[href*='/chapter/']",
+      "enabled": false
+    },
+    {
+      "name": "comixli",
+      "label": "Comix.li (مسدود توسط Cloudflare 403)",
+      "base_url": "https://comix.li",
+      "latest_url": "https://comix.li/",
+      "list_selector": "a[href*='/chapter/']",
+      "enabled": false
+    },
+    {
+      "name": "comixws",
+      "label": "Comix.ws (مسدود توسط Cloudflare 403)",
+      "base_url": "https://comix.ws",
+      "latest_url": "https://comix.ws/",
       "list_selector": "a[href*='/chapter/']",
       "enabled": false
     }

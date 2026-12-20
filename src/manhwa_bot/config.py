@@ -32,7 +32,9 @@ def _as_float(value: str | None, default: float) -> float:
 @dataclass(frozen=True)
 class Settings:
     bot_token: str = ""
-    interval_minutes: int = 360
+    interval_minutes: int = 120
+    check_align_hour: int | None = 0
+    check_timezone: str = "Asia/Tehran"
     state_path: Path = PROJECT_ROOT / "data" / "state.json"
     sites_path: Path = PROJECT_ROOT / "sites.json"
     feed_enabled: bool = True
@@ -42,7 +44,6 @@ class Settings:
         "mangadex",
         "asura",
         "elftoon",
-        "hijala",
         "hivetoons",
         "rokari",
         "thunderscans",
@@ -76,7 +77,7 @@ def load_settings(env_file: str | Path | None = ".env") -> Settings:
     state_path = Path(os.getenv("STATE_PATH") or PROJECT_ROOT / "data" / "state.json")
     sites_path = Path(os.getenv("SITES_PATH") or PROJECT_ROOT / "sites.json")
     default_sources = (
-        "mangadex,asura,elftoon,hijala,hivetoons,"
+        "mangadex,asura,elftoon,hivetoons,"
         "rokari,thunderscans,mgeko,kingofshojo,vortexscans"
     )
     feed_sources = tuple(
@@ -84,10 +85,19 @@ def load_settings(env_file: str | Path | None = ".env") -> Settings:
         for name in (os.getenv("FEED_SOURCES") or default_sources).split(",")
         if name.strip()
     )
+    raw_align = os.getenv("CHECK_ALIGN_HOUR")
+    if raw_align is not None and raw_align.strip() in {"-1", "none", "off", "false"}:
+        check_align_hour: int | None = None
+    elif raw_align is None or not raw_align.strip():
+        check_align_hour = 0
+    else:
+        check_align_hour = _as_int(raw_align, 0) % 24
 
     return Settings(
         bot_token=(os.getenv("TELEGRAM_BOT_TOKEN") or "").strip(),
-        interval_minutes=max(1, _as_int(os.getenv("CHECK_INTERVAL_MINUTES"), 360)),
+        interval_minutes=max(1, _as_int(os.getenv("CHECK_INTERVAL_MINUTES"), 120)),
+        check_align_hour=check_align_hour,
+        check_timezone=(os.getenv("CHECK_TIMEZONE") or "Asia/Tehran").strip(),
         state_path=state_path,
         sites_path=sites_path,
         feed_enabled=_as_bool(os.getenv("FEED_ENABLED"), True),

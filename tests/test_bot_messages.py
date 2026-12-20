@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from datetime import datetime, timezone
+
 from manhwa_bot.bot import (
     chapter_message,
     detect_source_from_url,
@@ -7,6 +9,7 @@ from manhwa_bot.bot import (
     format_interval_fa,
     notification_message,
     parse_follow_args,
+    seconds_until_next_aligned_run,
     series_reference,
 )
 from manhwa_bot.engine import ChatNotification
@@ -102,3 +105,26 @@ def test_detect_source_from_url_and_interval_formatting():
     assert detect_source_from_url("https://unknown.example/abc", sources) is None
     assert format_interval_fa(360) == "هر ۶ ساعت یه بار"
     assert format_interval_fa(15) == "هر ۱۵ دقیقه یه بار"
+    assert "زوج" in format_interval_fa(120, align_hour=0)
+    assert "فرد" in format_interval_fa(120, align_hour=1)
+
+
+def test_seconds_until_next_aligned_run():
+    now = datetime(2026, 12, 20, 19, 30, 0, tzinfo=timezone.utc)
+    # align_hour=0 with 120-min interval -> next tick is 20:00 (1800s)
+    assert seconds_until_next_aligned_run(120, 0, timezone.utc, now) == 1800.0
+    # align_hour=1 with 120-min interval -> next tick is 21:00 (5400s)
+    assert seconds_until_next_aligned_run(120, 1, timezone.utc, now) == 5400.0
+    # exactly on tick -> next tick is 2 hours later (7200s)
+    exact = datetime(2026, 12, 20, 20, 0, 0, tzinfo=timezone.utc)
+    assert seconds_until_next_aligned_run(120, 0, timezone.utc, exact) == 7200.0
+    # crossing midnight
+    late = datetime(2026, 12, 20, 23, 15, 0, tzinfo=timezone.utc)
+    assert seconds_until_next_aligned_run(120, 0, timezone.utc, late) == 2700.0
+
+
+def test_chapter_message_respects_series_title_override():
+    ch = chapter(series_title="WhatsApp", label="69")
+    msg = chapter_message(ch, "https://example.com/s", series_title_override="Real Title")
+    assert "Real Title" in msg
+    assert "WhatsApp" not in msg
