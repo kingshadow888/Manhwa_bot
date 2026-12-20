@@ -6,6 +6,7 @@ from pathlib import Path
 
 from manhwa_bot.http import Fetcher
 from manhwa_bot.sources.base import Source
+from manhwa_bot.sources.generic import GenericSiteSource
 from manhwa_bot.sources.html_site import CssSiteSource, SiteConfig
 from manhwa_bot.sources.mangadex import MangaDexSource
 
@@ -13,6 +14,7 @@ logger = logging.getLogger(__name__)
 
 __all__ = [
     "CssSiteSource",
+    "GenericSiteSource",
     "MangaDexSource",
     "SiteConfig",
     "Source",

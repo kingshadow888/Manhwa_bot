@@ -273,3 +273,26 @@ class StateStore:
         with self._lock:
             entry = self._data.get("downloads", {}).get(token)
             return dict(entry) if isinstance(entry, dict) else None
+
+    # generic persisted action payloads (e.g. search-follow buttons) ---------
+
+    def save_action(
+        self,
+        token: str,
+        payload: dict[str, str],
+        *,
+        limit: int = MAX_DOWNLOAD_TARGETS,
+    ) -> None:
+        with self._lock:
+            actions = self._data.setdefault("actions", {})
+            actions.pop(token, None)
+            actions[token] = dict(payload)
+            while len(actions) > limit:
+                oldest = next(iter(actions))
+                actions.pop(oldest, None)
+            self.save()
+
+    def get_action(self, token: str) -> dict[str, str] | None:
+        with self._lock:
+            entry = self._data.get("actions", {}).get(token)
+            return dict(entry) if isinstance(entry, dict) else None

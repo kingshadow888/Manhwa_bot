@@ -39,10 +39,13 @@ from manhwa_bot.engine import (
 )
 from manhwa_bot.http import Fetcher, FetchError
 from manhwa_bot.models import Chapter, Series
-from manhwa_bot.sources import CssSiteSource, Source, build_sources
+from manhwa_bot.search import SearchResult, extract_title_query_from_url, search_alternatives
+from manhwa_bot.sources import CssSiteSource, GenericSiteSource, Source, build_sources
 from manhwa_bot.storage import StateStore
 
 logger = logging.getLogger(__name__)
+
+_KNOWN_BLOCKED_HOSTS = frozenset({"comix.to", "comix.li", "comix.ws"})
 
 PERSIAN_DIGITS = str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹")
 MANGADEX_URL_RE = re.compile(r"mangadex\.org/(?:title|chapter)/([0-9a-f-]{36})", re.IGNORECASE)
@@ -234,6 +237,7 @@ class ManhwaBot:
             mangadex_lang=settings.mangadex_lang,
             max_chapters=settings.max_chapters_per_series,
         )
+        self.sources["auto"] = GenericSiteSource(self.fetcher)
         self.engine = UpdateEngine(self.storage, self.sources, settings)
         self._action_keys: dict[str, str] = {}
         self._active_downloads: set[tuple[int, str]] = set()
@@ -325,6 +329,7 @@ class ManhwaBot:
         )
         feed_badge = "🟢 روشن" if feed_on else "🔴 خاموش"
         mode_txt = "فقط کارهای جدید (چپتر ۱)" if self.settings.feed_new_series_only else "همه چپترهای جدید"
+        active_count = sum(1 for name in self.sources if name != "auto")
         text = (
             "⚙️ <b>وضعیت و تنظیمات ربات</b>\n"
             "━━━━━━━━━━━━━━\n"
@@ -332,7 +337,7 @@ class ManhwaBot:
             f"🔔 اعلان کارهای جدید: <b>{feed_badge}</b>\n"
             f"🎯 حالت فید: {mode_txt}\n"
             f"📚 کارهای فالوشده: <b>{fa(follows_count)}</b>\n"
-            f"🌐 سایت‌های فعال: <b>{fa(len(self.sources))}</b>\n\n"
+            f"🌐 سایت‌های فعال: <b>{fa(active_count)}</b> (+ شناسایی خودکار)\n\n"
             "خیالت راحت، من خودم سر وقت همه سایت‌ها رو چک می‌کنم و خبر میدم."
         )
         toggle_label = (
@@ -465,6 +470,70 @@ class ManhwaBot:
             "از این به بعد چپتر جدیدش بیاد خودم خبرت می‌کنم.",
         )
 
+    async def _follow_url_with_fallback(
+        self, chat_id: int, url: str
+    ) -> tuple[bool, str, list[list[InlineKeyboardButton]]]:
+        """Try known source -> auto-detect generic site -> manhwa/manhua search suggestions."""
+        detected = detect_source_from_url(url, self.sources)
+        if detected:
+            ok, msg = await self._follow_single(chat_id, detected, url)
+            if ok:
+                return True, msg, []
+            # If a known site failed to read, still offer search alternatives below
+            fail_reason = msg
+        else:
+            host = _host(url)
+            is_blocked_known = any(
+                host == b or host.endswith("." + b) for b in _KNOWN_BLOCKED_HOSTS
+            )
+            if is_blocked_known:
+                fail_reason = f"⚠️ سایت <code>{esc(host)}</code> پشت Cloudflare است و مستقیم باز نمی‌شود."
+            else:
+                ok, msg = await self._follow_single(chat_id, "auto", url)
+                if ok:
+                    return (
+                        True,
+                        msg + "\n✨ <i>(این سایت به‌صورت خودکار شناسایی و ثبت شد)</i>",
+                        [],
+                    )
+                fail_reason = msg
+
+        query = extract_title_query_from_url(url)
+        if not query:
+            return False, fail_reason, []
+        enabled = {n for n in self.sources if n != "auto"}
+        results: list[SearchResult] = await search_alternatives(
+            self.fetcher, query, enabled_sources=enabled, limit_per_site=2, max_total=5
+        )
+        if not results:
+            return (
+                False,
+                f"{fail_reason}\n\n🔎 برای «{esc(query)}» هم معادلی تو سایت‌های مانهوا/مانها پیدا نکردم.",
+                [],
+            )
+        lines = [
+            fail_reason,
+            "",
+            f"🔎 ولی برای «<b>{esc(query)}</b>» این گزینه‌ها رو تو منابع مانهوا/مانها پیدا کردم:",
+        ]
+        buttons: list[list[InlineKeyboardButton]] = []
+        for idx, item in enumerate(results, start=1):
+            link = html.escape(item.url, quote=True)
+            lines.append(
+                f"{fa(idx)}. <a href=\"{link}\">{esc(item.title)}</a> <i>({esc(item.source)})</i>"
+            )
+            tok = _key_token(f"sf:{item.source}:{item.url}")
+            self.storage.save_action(tok, {"source": item.source, "url": item.url})
+            short_title = item.title[:28] + ("…" if len(item.title) > 28 else "")
+            buttons.append(
+                [
+                    InlineKeyboardButton(
+                        f"➕ {short_title} ({item.source})", callback_data=f"sf:{tok}"
+                    )
+                ]
+            )
+        return False, "\n".join(lines), buttons
+
     # commands --------------------------------------------------------------
 
     async def cmd_start(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -475,6 +544,7 @@ class ManhwaBot:
         interval_txt = format_interval_fa(
             self.settings.interval_minutes, self.settings.check_align_hour
         )
+        active_count = sum(1 for name in self.sources if name != "auto")
         text = (
             "سلام! 👋 خوش اومدی.\n\n"
             "خیالت راحت باشه، لازم نیست خودت مدام سایت‌ها رو چک کنی:\n"
@@ -484,7 +554,7 @@ class ManhwaBot:
             "➕ <b>چطوری کارهای خودت رو اضافه کنی؟</b>\n"
             "فقط لینک صفحه مانهوا رو همینجا بفرست (حتی چندتا لینک با هم!) — خودم می‌فهمم مال کدوم سایته و فالوش می‌کنم.\n\n"
             f"🔔 اعلان کارهای جدید: <b>{feed_state}</b>\n"
-            f"🌐 سایت‌های فعال: <b>{fa(len(self.sources))} سایت</b>"
+            f"🌐 سایت‌های فعال: <b>{fa(active_count)} سایت</b> (+ شناسایی خودکار سایت‌های جدید)"
         )
         await update.message.reply_text(
             text, parse_mode=ParseMode.HTML, reply_markup=MAIN_MENU
@@ -519,13 +589,15 @@ class ManhwaBot:
             return
         lines = ["🌐 <b>سایت‌هایی که الان چک می‌کنم</b>", "━━━━━━━━━━━━━━"]
         for name in sorted(self.sources):
+            if name == "auto":
+                continue
             source = self.sources[name]
             if isinstance(source, CssSiteSource):
                 url = source.config.base_url
                 lines.append(f'• <code>{esc(name)}</code> — <a href="{html.escape(url, quote=True)}">{esc(_host(url))}</a>')
             else:
                 lines.append('• <code>mangadex</code> — <a href="https://mangadex.org">mangadex.org</a>')
-        lines.append("\n💡 برای فالو کردن، فقط لینک هر کدوم از این سایت‌ها رو همینجا بفرست!")
+        lines.append("\n💡 برای فالو کردن، لینک هر سایتی رو بفرست؛ سایت‌های جدید رو هم خودکار تشخیص می‌دم و اگه باز نشد، معادلش رو تو منابع مانهوا/مانها جستجو می‌کنم!")
         await update.message.reply_text(
             "\n".join(lines),
             parse_mode=ParseMode.HTML,
@@ -630,14 +702,15 @@ class ManhwaBot:
 
         if len(args) == 1 and args[0].startswith(("http://", "https://")):
             url = args[0].strip()
-            detected = detect_source_from_url(url, self.sources)
-            if not detected:
-                await update.message.reply_text(
-                    "این سایت رو نمی‌شناسم 🤔 با دکمه «🌐 سایت‌ها» ببین کدوم سایت‌ها پشتیبانی میشن.",
-                    reply_markup=MAIN_MENU,
-                )
-                return
-            source_name, reference = detected, url
+            wait_msg = await update.message.reply_text("یه لحظه، دارم چک می‌کنم… ⏳")
+            _, reply, buttons = await self._follow_url_with_fallback(chat_id, url)
+            await wait_msg.edit_text(
+                reply,
+                parse_mode=ParseMode.HTML,
+                disable_web_page_preview=True,
+                reply_markup=InlineKeyboardMarkup(buttons) if buttons else None,
+            )
+            return
         else:
             parsed = parse_follow_args(args)
             if parsed is None:
@@ -832,17 +905,16 @@ class ManhwaBot:
                 else "یه لحظه، دارم این لینک رو چک می‌کنم… ⏳"
             )
             results: list[str] = []
+            buttons: list[list[InlineKeyboardButton]] = []
             for url in unique_urls:
-                source_name = detect_source_from_url(url, self.sources)
-                if not source_name:
-                    results.append(f"❌ سایتش پشتیبانی نمیشه: {esc(_host(url) or url)}")
-                    continue
-                _, msg = await self._follow_single(chat_id, source_name, url)
+                _, msg, extra_btns = await self._follow_url_with_fallback(chat_id, url)
                 results.append(msg)
+                buttons.extend(extra_btns)
             await wait_msg.edit_text(
                 "\n\n".join(results)[:4000],
                 parse_mode=ParseMode.HTML,
                 disable_web_page_preview=True,
+                reply_markup=InlineKeyboardMarkup(buttons[:8]) if buttons else None,
             )
             return
 
@@ -894,6 +966,19 @@ class ManhwaBot:
                 await query.message.reply_text(f"ℹ️ «{title}» از قبل تو لیستت هست.")
             return
 
+        if data.startswith("sf:"):
+            token = data[3:]
+            payload = self.storage.get_action(token)
+            if not payload:
+                await query.message.reply_text("این پیشنهاد قدیمی شده؛ لینک رو دوباره بفرست.")
+                return
+            wait_msg = await query.message.reply_text("یه لحظه، دارم اضافه‌ش می‌کنم… ⏳")
+            _, reply = await self._follow_single(
+                chat_id, payload.get("source", ""), payload.get("url", "")
+            )
+            await wait_msg.edit_text(reply, parse_mode=ParseMode.HTML)
+            return
+
         if data.startswith("dl:"):
             token = data[3:]
             target = self.storage.get_download(token)
@@ -910,7 +995,13 @@ class ManhwaBot:
             series_title = target.get("title", "chapter")
             chapter_label = target.get("label", "?")
             source = self.sources.get(source_name)
-            base_url = source.config.base_url if isinstance(source, CssSiteSource) else ""
+            if isinstance(source, CssSiteSource):
+                base_url = source.config.base_url
+            elif source_name == "auto" and chapter_url:
+                parsed_ch = urlparse(chapter_url)
+                base_url = f"{parsed_ch.scheme}://{parsed_ch.netloc}" if parsed_ch.netloc else ""
+            else:
+                base_url = ""
             status_msg = await query.message.reply_text(
                 f"⏳ دارم «<b>{esc(series_title)}</b>» چپتر {esc(fa(chapter_label))} رو دانلود و زیپ می‌کنم…",
                 parse_mode=ParseMode.HTML,

@@ -50,6 +50,8 @@ class Settings:
         "mgeko",
         "kingofshojo",
         "vortexscans",
+        "kaynscans",
+        "rinkocomics",
     )
     mangadex_lang: str = "en"
     max_chapters_per_series: int = 100
@@ -78,7 +80,7 @@ def load_settings(env_file: str | Path | None = ".env") -> Settings:
     sites_path = Path(os.getenv("SITES_PATH") or PROJECT_ROOT / "sites.json")
     default_sources = (
         "mangadex,asura,elftoon,hivetoons,"
-        "rokari,thunderscans,mgeko,kingofshojo,vortexscans"
+        "rokari,thunderscans,mgeko,kingofshojo,vortexscans,kaynscans,rinkocomics"
     )
     feed_sources = tuple(
         name.strip()

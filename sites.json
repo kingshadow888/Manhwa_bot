@@ -128,6 +128,34 @@
       "enabled": true
     },
     {
+      "name": "kaynscans",
+      "label": "Kayn Scans",
+      "base_url": "https://kaynscans.com",
+      "latest_url": "https://kaynscans.com/",
+      "list_selector": "a[href*='/series/comic/'][href*='/chapter/']",
+      "chapter_regex": "(?:chapter|ch\\.?)[\\s\\-_#]*([0-9]+(?:\\.[0-9]+)?)",
+      "chapter_url_regex": "/series/comic/(?P<slug>[^/]+)/chapter/(?P<chapter>[^/?#]+)",
+      "series_url_template": "{base}/series/comic/{slug}",
+      "title_suffix": "— Kayn Scans",
+      "referer": true,
+      "warmup": false,
+      "enabled": true
+    },
+    {
+      "name": "rinkocomics",
+      "label": "Rinko Comics",
+      "base_url": "https://rinkocomics.com",
+      "latest_url": "https://rinkocomics.com/",
+      "list_selector": "a[href*='/chapter/'][href*='-chapter-']",
+      "chapter_regex": "(?:chapter|ch\\.?)[\\s\\-_#]*([0-9]+(?:\\.[0-9]+)?)",
+      "chapter_url_regex": "/chapter/(?P<slug>[^/]+)-chapter-(?P<chapter>[0-9]+(?:\\.[0-9]+)?)/?",
+      "series_url_template": "{base}/comic/{slug}/",
+      "title_suffix": "- Read Online | Rinko Comics",
+      "referer": true,
+      "warmup": false,
+      "enabled": true
+    },
+    {
       "name": "comix",
       "label": "Comix.to (مسدود توسط Cloudflare 403)",
       "base_url": "https://comix.to",
