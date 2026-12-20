@@ -39,7 +39,13 @@ from manhwa_bot.engine import (
 )
 from manhwa_bot.http import Fetcher, FetchError
 from manhwa_bot.models import Chapter, Series
-from manhwa_bot.search import SearchResult, extract_title_query_from_url, search_alternatives
+from manhwa_bot.search import (
+    SearchResult,
+    extract_chapter_number_from_url,
+    extract_title_query_from_url,
+    find_chapter_matches,
+    search_alternatives,
+)
 from manhwa_bot.sources import CssSiteSource, GenericSiteSource, Source, build_sources
 from manhwa_bot.sources.generic import CHAPTER_PATH_RE
 from manhwa_bot.storage import StateStore
@@ -344,9 +350,10 @@ class ManhwaBot:
         text = (
             "⬇️ <b>دانلود آخرین چپتر (فایل زیپ)</b>\n"
             f"{COOL_LINE}\n"
-            "لینک صفحه مانهوا <b>یا</b> لینک مستقیم یک چپتر رو همینجا بفرست:\n\n"
+            "لینک صفحه مانهوا، لینک چپتر، یا حتی لینک <code>comix</code> رو همینجا بفرست:\n\n"
             "🔹 لینک صفحه سری ← <b>آخرین چپتر</b> رو پیدا و زیپ می‌کنم\n"
-            "🔹 لینک مستقیم چپتر ← <b>همون چپتر</b> رو زیپ می‌کنم\n\n"
+            "🔹 لینک مستقیم چپتر ← <b>همون چپتر</b> رو زیپ می‌کنم\n"
+            "🔹 لینک <code>comix</code> ← همون چپتر رو از منابع باز پیدا و زیپ می‌کنم\n\n"
             "<i>منتظر لینکت هستم…</i>"
         )
         markup = InlineKeyboardMarkup(
@@ -787,6 +794,71 @@ class ManhwaBot:
         try:
             source_name, ch_url, title, label = await self._resolve_download_target_from_url(url)
         except DownloadError as exc:
+            query = extract_title_query_from_url(url)
+            target_ch = extract_chapter_number_from_url(url)
+            if query:
+                ch_hint = f" (چپتر {fa(target_ch)})" if target_ch else ""
+                await status_msg.edit_text(
+                    f"▫️ {str(exc)}\n\n"
+                    f"🔎 دارم «<b>{esc(query)}</b>»{ch_hint} رو تو منابع باز مانهوا/مانها می‌گردم…",
+                    parse_mode=ParseMode.HTML,
+                )
+                enabled = {n for n in self.sources if n != "auto"}
+                matches = await find_chapter_matches(
+                    self.fetcher,
+                    self.sources,
+                    query,
+                    target_chapter=target_ch,
+                    enabled_sources=enabled,
+                )
+                if matches:
+                    heading = (
+                        f"🧊 برای «<b>{esc(query)}</b>»{ch_hint} این گزینه‌ها رو پیدا کردم:"
+                    )
+                    lines = [f"▫️ {str(exc)}", "", heading, COOL_LINE]
+                    rows: list[list[InlineKeyboardButton]] = []
+                    for idx, match in enumerate(matches, start=1):
+                        lbl_fa = fa(match.chapter_label)
+                        link = html.escape(match.series_url, quote=True)
+                        lines.append(
+                            f"{fa(idx)}. <a href=\"{link}\">{esc(match.series_title)}</a> "
+                            f"· چپتر <b>{esc(lbl_fa)}</b> <i>({esc(match.source)})</i>"
+                        )
+                        tok = _key_token(f"{match.source}:{match.chapter_url}")
+                        self.storage.save_download(
+                            tok,
+                            {
+                                "source": match.source,
+                                "url": match.chapter_url,
+                                "title": match.series_title,
+                                "label": match.chapter_label,
+                            },
+                        )
+                        rows.append(
+                            [
+                                InlineKeyboardButton(
+                                    f"📥 زیپ چپتر {lbl_fa} ({match.source})",
+                                    callback_data=f"dl:{tok}",
+                                )
+                            ]
+                        )
+                    rows.append(
+                        [InlineKeyboardButton("‹ بازگشت به منوی اصلی", callback_data="nav:home")]
+                    )
+                    await status_msg.edit_text(
+                        "\n".join(lines)[:4000],
+                        parse_mode=ParseMode.HTML,
+                        disable_web_page_preview=True,
+                        reply_markup=InlineKeyboardMarkup(rows),
+                    )
+                    return
+                await status_msg.edit_text(
+                    f"▫️ {str(exc)}\n\n"
+                    f"متأسفانه برای «<b>{esc(query)}</b>»{ch_hint} معادلی تو منابع باز پیدا نشد.",
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=self._back_markup(),
+                )
+                return
             await status_msg.edit_text(
                 f"▫️ {str(exc)}",
                 parse_mode=ParseMode.HTML,

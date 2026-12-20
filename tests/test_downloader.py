@@ -134,3 +134,25 @@ def test_download_chapter_zip_creates_archive_and_splits():
 
 def test_safe_zip_base_name():
     assert safe_zip_base_name('Bad/Name:*?"<>|', "12.5") == "BadName_Ch12.5"
+
+
+def test_parse_html_chapter_images_extracts_all_nextjs_relative_pages_sorted():
+    html = """
+    <main>
+      <img src="/uploads/series/my-manhwa/c12/p0010.jpg" />
+      <img src="/uploads/series/my-manhwa/c12/p0002.jpg" />
+    </main>
+    <script>
+      self.__next_f.push([1, "pages:[/uploads/series/my-manhwa/c12/p0001.jpg,/uploads/series/my-manhwa/c12/p0002.jpg,/uploads/series/my-manhwa/c12/p0010.jpg]"]);
+    </script>
+    """
+    urls = parse_html_chapter_images(
+        html,
+        "https://kaynscans.com/series/comic/my-manhwa/chapter/1",
+        "https://kaynscans.com",
+    )
+    assert urls == [
+        "https://kaynscans.com/uploads/series/my-manhwa/c12/p0001.jpg",
+        "https://kaynscans.com/uploads/series/my-manhwa/c12/p0002.jpg",
+        "https://kaynscans.com/uploads/series/my-manhwa/c12/p0010.jpg",
+    ]

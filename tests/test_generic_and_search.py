@@ -3,7 +3,13 @@ from __future__ import annotations
 import asyncio
 
 from manhwa_bot.engine import split_series_key
-from manhwa_bot.search import extract_title_query_from_url, search_alternatives
+from manhwa_bot.models import Chapter, Series
+from manhwa_bot.search import (
+    extract_chapter_number_from_url,
+    extract_title_query_from_url,
+    find_chapter_matches,
+    search_alternatives,
+)
 from manhwa_bot.sources.generic import (
     GenericSiteSource,
     is_safe_public_url,
@@ -109,3 +115,39 @@ def test_search_alternatives_ranks_manhwa_sites_and_mangadex():
     )
     assert [r.source for r in results] == ["rokari", "mangadex"]
     assert results[0].url == "https://rokaricomics.com/manga/villainess-life/"
+
+
+def test_comix_chapter_url_extraction_and_exact_chapter_match():
+    url = "https://comix.li/title/2e7k-villainess-life/99912-chapter-12.5"
+    assert extract_title_query_from_url(url) == "villainess life"
+    assert extract_chapter_number_from_url(url) == "12.5"
+    assert extract_chapter_number_from_url("https://comix.li/title/2e7k-villainess-life") is None
+
+    class DummyMatchSrc:
+        async def resolve_series(self, ref):
+            return Series("rokari", "villainess-life", "Villainess Life", ref)
+
+        async def series_chapters(self, sid):
+            return [
+                Chapter("rokari", sid, "Villainess Life", "c13", "13", "", "https://rokari.test/ch-13"),
+                Chapter("rokari", sid, "Villainess Life", "c125", "12.5", "", "https://rokari.test/ch-12-5"),
+            ]
+
+    fetcher = FakeSearchFetcher(
+        html_by_host={
+            "rokaricomics.com": '<a href="https://rokaricomics.com/manga/villainess-life/">Villainess Life</a>',
+        }
+    )
+    matches = asyncio.run(
+        find_chapter_matches(
+            fetcher,
+            {"rokari": DummyMatchSrc()},
+            "villainess life",
+            target_chapter="12.5",
+            enabled_sources={"rokari"},
+        )
+    )
+    assert len(matches) == 1
+    assert matches[0].chapter_label == "12.5"
+    assert matches[0].chapter_url == "https://rokari.test/ch-12-5"
+    assert matches[0].exact_match is True

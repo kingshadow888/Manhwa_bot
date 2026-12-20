@@ -27,6 +27,10 @@ CHAPTER_ASSET_URL_RE = re.compile(
     r'https?://[^"\'\s<>]+?/(?:chapters|chapter|uploads/series)/[^"\'\s<>]+?\.(?:webp|jpe?g|png)(?:\?[^"\'\s<>]*)?',
     re.IGNORECASE,
 )
+RELATIVE_SERIES_PAGE_RE = re.compile(
+    r'/uploads/series/[^/"\'\s<>\\,]+/[^/"\'\s<>\\,]+/p(\d+)[^/"\'\s<>\\,\]]*\.(?:webp|jpe?g|png)',
+    re.IGNORECASE,
+)
 SAFE_FILENAME_RE = re.compile(r'[^\w\-. ]+', re.UNICODE)
 
 # Telegram Bot API upload limit is 50 MB; keep safe headroom.
@@ -112,6 +116,20 @@ def parse_ts_reader_images(page_html: str) -> list[str]:
     return _dedupe([u for u in urls if _is_valid_page_url(u)])
 
 
+def _extract_relative_series_pages(page_html: str, origin: str) -> list[str]:
+    """Extract ordered chapter pages from Next.js payloads (e.g. KaynScans / ElfToon)."""
+    unescaped = html_lib.unescape(page_html).replace("\\/", "/")
+    found: dict[str, int] = {}
+    for match in RELATIVE_SERIES_PAGE_RE.finditer(unescaped):
+        rel_path = match.group(0)
+        if _is_valid_page_url(rel_path):
+            found[rel_path] = int(match.group(1))
+    if not found:
+        return []
+    ordered = sorted(found.items(), key=lambda kv: (kv[1], kv[0]))
+    return [urljoin(origin.rstrip("/") + "/", rel) for rel, _ in ordered]
+
+
 def parse_html_chapter_images(page_html: str, page_url: str, base_url: str = "") -> list[str]:
     """Extract ordered chapter page image URLs from a reader HTML page."""
     ts_images = parse_ts_reader_images(page_html)
@@ -119,6 +137,7 @@ def parse_html_chapter_images(page_html: str, page_url: str, base_url: str = "")
         return ts_images
 
     origin = base_url.rstrip("/") or page_url
+    relative_pages = _extract_relative_series_pages(page_html, origin)
     soup = BeautifulSoup(page_html, "html.parser")
     selectors = (
         "#readerarea img",
@@ -154,6 +173,8 @@ def parse_html_chapter_images(page_html: str, page_url: str, base_url: str = "")
         if len(candidates) > len(best):
             best = candidates
 
+    if len(relative_pages) > len(best):
+        return relative_pages
     if len(best) >= 2:
         return best
 

@@ -53,6 +53,16 @@ _UUID_RE = re.compile(
 _STOPWORDS = frozenset({"the", "of", "in", "a", "an", "to", "and", "is", "on", "for", "my", "i"})
 
 
+_CHAPTER_SEG_RE = re.compile(
+    r"^(?:\d+[-_])?(?:chapter|ch|ep|episode)[-_]?([0-9]+(?:\.[0-9]+)?)(?:$|[-_])",
+    re.IGNORECASE,
+)
+_INLINE_CHAPTER_RE = re.compile(
+    r"(?:^|[-_/])(?:chapter|ch|ep|episode)[-_]?([0-9]+(?:\.[0-9]+)?)(?:$|[-_/?#])",
+    re.IGNORECASE,
+)
+
+
 @dataclass(frozen=True)
 class SearchResult:
     source: str
@@ -60,6 +70,25 @@ class SearchResult:
     url: str
     is_manhwa_site: bool = True
     score: float = 0.0
+
+
+@dataclass(frozen=True)
+class ChapterMatch:
+    source: str
+    series_title: str
+    series_url: str
+    chapter_url: str
+    chapter_label: str
+    exact_match: bool = False
+
+
+def extract_chapter_number_from_url(url: str) -> str | None:
+    """Extract chapter number from a chapter URL (including Comix-style /12345-chapter-45)."""
+    path = urlparse(url.strip()).path
+    match = _INLINE_CHAPTER_RE.search(path)
+    if match:
+        return match.group(1)
+    return None
 
 
 def extract_title_query_from_url(url: str) -> str:
@@ -75,7 +104,7 @@ def extract_title_query_from_url(url: str) -> str:
             continue
         if re.fullmatch(r"\d+(?:\.\d+)?", low):
             continue
-        if re.match(r"^(?:chapter|ch|ep|episode)[-_]?\d", low):
+        if _CHAPTER_SEG_RE.match(low):
             continue
         raw_slug = part
         break
@@ -247,3 +276,77 @@ async def search_alternatives(
         reverse=True,
     )
     return combined[:max_total]
+
+
+def _as_float(label: str) -> float | None:
+    try:
+        return float((label or "").strip())
+    except ValueError:
+        return None
+
+
+async def find_chapter_matches(
+    fetcher: Fetcher,
+    sources: dict,
+    query: str,
+    target_chapter: str | None = None,
+    enabled_sources: set[str] | None = None,
+    *,
+    max_candidates: int = 5,
+) -> list[ChapterMatch]:
+    """Search open manhwa/manhua sites + MangaDex (ko/zh) and resolve matching chapter URLs."""
+    candidates = await search_alternatives(
+        fetcher,
+        query,
+        enabled_sources=enabled_sources,
+        limit_per_site=2,
+        max_total=max_candidates,
+    )
+    if not candidates:
+        return []
+
+    target_num = _as_float(target_chapter) if target_chapter else None
+    semaphore = asyncio.Semaphore(3)
+
+    async def inspect(item: SearchResult) -> ChapterMatch | None:
+        source = sources.get(item.source)
+        if source is None:
+            return None
+        async with semaphore:
+            try:
+                series = await source.resolve_series(item.url)
+                chapters = await source.series_chapters(series.series_id)
+            except Exception as exc:
+                logger.debug("بررسی جایگزین %s (%s) ناموفق بود: %s", item.source, item.url, exc)
+                return None
+        if not chapters:
+            return None
+        chosen = None
+        exact = False
+        if target_num is not None:
+            for ch in chapters:
+                ch_num = _as_float(ch.chapter_label)
+                if ch_num is not None and abs(ch_num - target_num) < 1e-6:
+                    chosen = ch
+                    exact = True
+                    break
+        if chosen is None:
+            if target_num is not None:
+                return None
+            chosen = chapters[0]
+        return ChapterMatch(
+            source=item.source,
+            series_title=series.title or chosen.series_title or item.title,
+            series_url=series.url or item.url,
+            chapter_url=chosen.url,
+            chapter_label=chosen.chapter_label or (target_chapter or "?"),
+            exact_match=exact,
+        )
+
+    raw_matches = await asyncio.gather(*(inspect(c) for c in candidates), return_exceptions=True)
+    matches = [m for m in raw_matches if isinstance(m, ChapterMatch)]
+    matches.sort(
+        key=lambda m: (m.exact_match, m.source != "mangadex"),
+        reverse=True,
+    )
+    return matches
