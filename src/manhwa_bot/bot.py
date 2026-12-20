@@ -41,6 +41,7 @@ from manhwa_bot.http import Fetcher, FetchError
 from manhwa_bot.models import Chapter, Series
 from manhwa_bot.search import SearchResult, extract_title_query_from_url, search_alternatives
 from manhwa_bot.sources import CssSiteSource, GenericSiteSource, Source, build_sources
+from manhwa_bot.sources.generic import CHAPTER_PATH_RE
 from manhwa_bot.storage import StateStore
 
 logger = logging.getLogger(__name__)
@@ -49,20 +50,25 @@ _KNOWN_BLOCKED_HOSTS = frozenset({"comix.to", "comix.li", "comix.ws"})
 
 PERSIAN_DIGITS = str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹")
 MANGADEX_URL_RE = re.compile(r"mangadex\.org/(?:title|chapter)/([0-9a-f-]{36})", re.IGNORECASE)
+MANGADEX_CHAPTER_URL_RE = re.compile(r"mangadex\.org/chapter/([0-9a-f-]{36})", re.IGNORECASE)
 URL_RE = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
 
+COOL_LINE = "──────────────────────"
+
 BTN_LIST = "📚 کارهای من"
-BTN_NEW = "🆕 کارهای جدید الان"
-BTN_ADD = "➕ اضافه کردن کار"
-BTN_CHECK = "🔍 چک کردن الان"
+BTN_NEW = "❄️ کارهای جدید"
+BTN_DL_LATEST = "⬇️ دانلود آخرین چپتر"
+BTN_ADD = "➕ افزودن کار"
+BTN_CHECK = "🔍 چک فوری"
 BTN_SITES = "🌐 سایت‌ها"
-BTN_SETTINGS = "⚙️ وضعیت و تنظیمات"
+BTN_SETTINGS = "⚙️ تنظیمات"
 
 MAIN_MENU = ReplyKeyboardMarkup(
     [
         [BTN_LIST, BTN_NEW],
-        [BTN_ADD, BTN_CHECK],
-        [BTN_SITES, BTN_SETTINGS],
+        [BTN_DL_LATEST, BTN_ADD],
+        [BTN_CHECK, BTN_SITES],
+        [BTN_SETTINGS],
     ],
     resize_keyboard=True,
 )
@@ -150,15 +156,15 @@ def chapter_message(
     is_new_series: bool = False,
     series_title_override: str = "",
 ) -> str:
-    prefix = "🆕 کار جدید: " if is_new_series else "📖 "
+    prefix = "💠 کار جدید · " if is_new_series else "❄️ "
     display_title = series_title_override or chapter.series_title
     heading = f"{prefix}<b>{esc(display_title)}</b>"
     label = chapter.chapter_label or "?"
     lines = [
         heading,
-        "━━━━━━━━━━━━━━",
-        f"🌐 منبع: <code>{esc(chapter.source)}</code>",
-        f"✨ چپتر {esc(fa(label))} منتشر شد",
+        COOL_LINE,
+        f"🔹 منبع: <code>{esc(chapter.source)}</code>",
+        f"🧊 چپتر <b>{esc(fa(label))}</b> منتشر شد",
     ]
     extra_title = chapter.title.strip()
     if (
@@ -167,8 +173,8 @@ def chapter_message(
         and not extra_title.lower().startswith("chapter")
         and extra_title.lower() != display_title.lower()
     ):
-        lines.append(f"📝 عنوان: {esc(extra_title)}")
-    lines.append(f'🔗 <a href="{html.escape(chapter.url, quote=True)}">خواندن چپتر</a>')
+        lines.append(f"▫️ عنوان: {esc(extra_title)}")
+    lines.append(f'🌊 <a href="{html.escape(chapter.url, quote=True)}">خواندن چپتر</a>')
     if series_url:
         lines.append(f'📌 <a href="{html.escape(series_url, quote=True)}">صفحه سری</a>')
     return "\n".join(lines)
@@ -182,19 +188,19 @@ def notification_message(notification: ChatNotification) -> str:
             is_new_series=notification.is_new_series,
             series_title_override=notification.series_title,
         )
-    prefix = "🆕 کار جدید: " if notification.is_new_series else "📚 "
+    prefix = "💠 کار جدید · " if notification.is_new_series else "🧊 "
     source_name = notification.chapters[0].source if notification.chapters else ""
     lines = [
-        f"{prefix}<b>{esc(notification.series_title)}</b> — "
-        f"{fa(len(notification.chapters))} چپتر جدید",
-        "━━━━━━━━━━━━━━",
+        f"{prefix}<b>{esc(notification.series_title)}</b>",
+        f"▫️ {fa(len(notification.chapters))} چپتر جدید",
+        COOL_LINE,
     ]
     if source_name:
-        lines.append(f"🌐 منبع: <code>{esc(source_name)}</code>")
+        lines.append(f"🔹 منبع: <code>{esc(source_name)}</code>")
     for chapter in notification.chapters:
         label = esc(fa(chapter.chapter_label or "?"))
         lines.append(
-            f'• چپتر {label} — <a href="{html.escape(chapter.url, quote=True)}">خواندن</a>'
+            f'◦ چپتر {label} — <a href="{html.escape(chapter.url, quote=True)}">خواندن</a>'
         )
     if notification.series_url:
         lines.append(
@@ -241,6 +247,7 @@ class ManhwaBot:
         self.engine = UpdateEngine(self.storage, self.sources, settings)
         self._action_keys: dict[str, str] = {}
         self._active_downloads: set[tuple[int, str]] = set()
+        self._awaiting_download: set[int] = set()
         self.application = (
             Application.builder()
             .token(settings.bot_token)
@@ -276,12 +283,106 @@ class ManhwaBot:
             return source.config.extra.get("label") or source.config.name
         return "MangaDex" if name == "mangadex" else name
 
+    # UI builders (cool frosty glass theme) ---------------------------------
+
+    def _main_inline_markup(self) -> InlineKeyboardMarkup:
+        return InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton("📚 کارهای من", callback_data="nav:list"),
+                    InlineKeyboardButton("❄️ کارهای جدید", callback_data="nav:new"),
+                ],
+                [
+                    InlineKeyboardButton("⬇️ دانلود آخرین چپتر", callback_data="nav:dl"),
+                    InlineKeyboardButton("➕ افزودن کار", callback_data="nav:add"),
+                ],
+                [
+                    InlineKeyboardButton("🔍 چک فوری", callback_data="do:check"),
+                    InlineKeyboardButton("🌐 سایت‌ها", callback_data="nav:sites"),
+                ],
+                [InlineKeyboardButton("⚙️ وضعیت و تنظیمات", callback_data="nav:settings")],
+            ]
+        )
+
+    def _back_markup(self) -> InlineKeyboardMarkup:
+        return InlineKeyboardMarkup(
+            [[InlineKeyboardButton("‹ بازگشت به منوی اصلی", callback_data="nav:home")]]
+        )
+
+    def _start_text(self, chat_id: int) -> str:
+        chat = self.storage.chat(chat_id)
+        feed_state = "💠 روشن" if chat.get("feed") else "▫️ خاموش"
+        interval_txt = format_interval_fa(
+            self.settings.interval_minutes, self.settings.check_align_hour
+        )
+        active_count = sum(1 for name in self.sources if name != "auto")
+        follows_count = len(chat.get("follows", []))
+        return (
+            "❄️ <b>ManhwaChecker</b>\n"
+            f"{COOL_LINE}\n"
+            "همه‌چیز آماده است؛ لازم نیست خودت مدام سایت‌ها رو چک کنی.\n\n"
+            f"🔹 بررسی خودکار: <b>{interval_txt}</b>\n"
+            f"🔹 اعلان کارهای جدید: <b>{feed_state}</b>\n"
+            f"🔹 کارهای فالوشده: <b>{fa(follows_count)}</b>\n"
+            f"🔹 منابع فعال: <b>{fa(active_count)} سایت</b> + شناسایی خودکار\n"
+            f"{COOL_LINE}\n"
+            "• برای <b>فالو کردن</b>، لینک مانهوا رو همینجا بفرست.\n"
+            "• برای <b>دانلود مستقیم آخرین چپتر</b>، دکمه زیر رو بزن."
+        )
+
+    def _add_text(self) -> str:
+        return (
+            "➕ <b>افزودن کار به لیست</b>\n"
+            f"{COOL_LINE}\n"
+            "فقط لینک صفحه مانهوا رو همینجا بفرست.\n"
+            "• حتی می‌تونی چندتا لینک رو خط‌به‌خط توی یه پیام بفرستی.\n"
+            "• سایت‌های جدید هم خودکار شناسایی می‌شن.\n"
+            "• اگه سایتی مسدود باشه، معادلش رو تو منابع مانهوا/مانها پیدا می‌کنم."
+        )
+
+    def _dl_prompt_text_and_markup(self) -> tuple[str, InlineKeyboardMarkup]:
+        text = (
+            "⬇️ <b>دانلود آخرین چپتر (فایل زیپ)</b>\n"
+            f"{COOL_LINE}\n"
+            "لینک صفحه مانهوا <b>یا</b> لینک مستقیم یک چپتر رو همینجا بفرست:\n\n"
+            "🔹 لینک صفحه سری ← <b>آخرین چپتر</b> رو پیدا و زیپ می‌کنم\n"
+            "🔹 لینک مستقیم چپتر ← <b>همون چپتر</b> رو زیپ می‌کنم\n\n"
+            "<i>منتظر لینکت هستم…</i>"
+        )
+        markup = InlineKeyboardMarkup(
+            [[InlineKeyboardButton("✖️ انصراف", callback_data="nav:cancel")]]
+        )
+        return text, markup
+
+    def _sites_text_and_markup(self) -> tuple[str, InlineKeyboardMarkup]:
+        if not self.sources:
+            return "فعلاً هیچ سایتی فعال نیست؛ فایل sites.json رو چک کن.", self._back_markup()
+        lines = ["🌐 <b>منابع فعال</b>", COOL_LINE]
+        for name in sorted(self.sources):
+            if name == "auto":
+                continue
+            source = self.sources[name]
+            if isinstance(source, CssSiteSource):
+                url = source.config.base_url
+                lines.append(
+                    f'🔹 <code>{esc(name)}</code> · <a href="{html.escape(url, quote=True)}">{esc(_host(url))}</a>'
+                )
+            else:
+                lines.append(
+                    '🔹 <code>mangadex</code> · <a href="https://mangadex.org">mangadex.org</a>'
+                )
+        lines.append(
+            f"\n{COOL_LINE}\n"
+            "▫️ سایت‌های خارج از لیست هم خودکار شناسایی می‌شن."
+        )
+        return "\n".join(lines), self._back_markup()
+
     def _notification_markup(self, notification: ChatNotification) -> InlineKeyboardMarkup | None:
         rows: list[list[InlineKeyboardButton]] = []
         link_row: list[InlineKeyboardButton] = []
         if len(notification.chapters) == 1 and notification.chapters[0].url:
             link_row.append(
-                InlineKeyboardButton("📖 خوندن چپتر", url=notification.chapters[0].url)
+                InlineKeyboardButton("🌊 خوندن چپتر", url=notification.chapters[0].url)
             )
         if notification.series_url:
             link_row.append(InlineKeyboardButton("📌 صفحه کار", url=notification.series_url))
@@ -327,27 +428,29 @@ class ManhwaBot:
         interval_txt = format_interval_fa(
             self.settings.interval_minutes, self.settings.check_align_hour
         )
-        feed_badge = "🟢 روشن" if feed_on else "🔴 خاموش"
+        feed_badge = "💠 روشن" if feed_on else "▫️ خاموش"
         mode_txt = "فقط کارهای جدید (چپتر ۱)" if self.settings.feed_new_series_only else "همه چپترهای جدید"
         active_count = sum(1 for name in self.sources if name != "auto")
         text = (
-            "⚙️ <b>وضعیت و تنظیمات ربات</b>\n"
-            "━━━━━━━━━━━━━━\n"
-            f"⏰ بررسی خودکار: <b>{interval_txt}</b>\n"
-            f"🔔 اعلان کارهای جدید: <b>{feed_badge}</b>\n"
-            f"🎯 حالت فید: {mode_txt}\n"
-            f"📚 کارهای فالوشده: <b>{fa(follows_count)}</b>\n"
-            f"🌐 سایت‌های فعال: <b>{fa(active_count)}</b> (+ شناسایی خودکار)\n\n"
-            "خیالت راحت، من خودم سر وقت همه سایت‌ها رو چک می‌کنم و خبر میدم."
+            "⚙️ <b>وضعیت و تنظیمات</b>\n"
+            f"{COOL_LINE}\n"
+            f"🔹 بررسی خودکار: <b>{interval_txt}</b>\n"
+            f"🔹 اعلان کارهای جدید: <b>{feed_badge}</b>\n"
+            f"🔹 حالت فید: {mode_txt}\n"
+            f"🔹 کارهای فالوشده: <b>{fa(follows_count)}</b>\n"
+            f"🔹 منابع فعال: <b>{fa(active_count)}</b> (+ شناسایی خودکار)\n"
+            f"{COOL_LINE}\n"
+            "همه سایت‌ها سر وقت به‌صورت خودکار بررسی می‌شن."
         )
         toggle_label = (
-            "🔕 خاموش کردن اعلان کارهای جدید" if feed_on else "🔔 روشن کردن اعلان کارهای جدید"
+            "🔕 خاموش کردن اعلان کارهای جدید" if feed_on else "💠 روشن کردن اعلان کارهای جدید"
         )
         toggle_data = "feed:off" if feed_on else "feed:on"
         markup = InlineKeyboardMarkup(
             [
                 [InlineKeyboardButton(toggle_label, callback_data=toggle_data)],
-                [InlineKeyboardButton("🔍 همین الان یه چک بکن", callback_data="do:check")],
+                [InlineKeyboardButton("🔍 همین الان چک کن", callback_data="do:check")],
+                [InlineKeyboardButton("‹ بازگشت به منوی اصلی", callback_data="nav:home")],
             ]
         )
         return text, markup
@@ -360,6 +463,7 @@ class ManhwaBot:
             "help": self.cmd_help,
             "new": self.cmd_new,
             "latest": self.cmd_latest,
+            "dl": self.cmd_dl,
             "follow": self.cmd_follow,
             "unfollow": self.cmd_unfollow,
             "list": self.cmd_list,
@@ -379,6 +483,7 @@ class ManhwaBot:
         await application.bot.set_my_commands(
             [
                 BotCommand("start", "منوی اصلی و شروع"),
+                BotCommand("dl", "دانلود آخرین چپتر با لینک"),
                 BotCommand("list", "لیست کارهای فالوشده"),
                 BotCommand("new", "کارهای جدید (چپتر ۱) روی سایت‌ها"),
                 BotCommand("follow", "اضافه کردن کار جدید به لیستت"),
@@ -534,84 +639,229 @@ class ManhwaBot:
             )
         return False, "\n".join(lines), buttons
 
+    # download latest chapter helpers ---------------------------------------
+
+    def _source_base_url(self, source_name: str, chapter_url: str) -> str:
+        source = self.sources.get(source_name)
+        if isinstance(source, CssSiteSource):
+            return source.config.base_url
+        if source_name == "auto" and chapter_url:
+            parsed_ch = urlparse(chapter_url)
+            return f"{parsed_ch.scheme}://{parsed_ch.netloc}" if parsed_ch.netloc else ""
+        return ""
+
+    def _is_direct_chapter_url(self, url: str, source_name: str) -> bool:
+        if source_name == "mangadex":
+            return bool(MANGADEX_CHAPTER_URL_RE.search(url))
+        source = self.sources.get(source_name)
+        if isinstance(source, CssSiteSource) and source.config.chapter_url_regex:
+            if re.search(source.config.chapter_url_regex, url):
+                return True
+        return bool(CHAPTER_PATH_RE.search(urlparse(url).path))
+
+    async def _resolve_download_target_from_url(
+        self, url: str
+    ) -> tuple[str, str, str, str]:
+        """Resolve a series or direct chapter URL to (source, chapter_url, title, label)."""
+        detected = detect_source_from_url(url, self.sources)
+        if not detected:
+            host = _host(url)
+            if any(host == b or host.endswith("." + b) for b in _KNOWN_BLOCKED_HOSTS):
+                raise DownloadError(
+                    f"سایت <code>{esc(host)}</code> پشت Cloudflare است و مستقیم قابل دانلود نیست."
+                )
+            source_name = "auto"
+        else:
+            source_name = detected
+
+        source = self.sources[source_name]
+        if self._is_direct_chapter_url(url, source_name):
+            title = extract_title_query_from_url(url).title() or "chapter"
+            label = "?"
+            if isinstance(source, CssSiteSource) and source.config.chapter_url_regex:
+                m = re.search(source.config.chapter_url_regex, url)
+                if m:
+                    gd = m.groupdict()
+                    slug = gd.get("slug") or gd.get("series") or ""
+                    if slug:
+                        title = slug.replace("-", " ").title()
+                    raw_ch = gd.get("chapter") or ""
+                    ch_num = re.search(r"([0-9]+(?:\.[0-9]+)?)", raw_ch)
+                    label = ch_num.group(1) if ch_num else (raw_ch or "?")
+            else:
+                m = CHAPTER_PATH_RE.search(urlparse(url).path)
+                if m:
+                    label = m.group(1)
+            return source_name, url, title, label
+
+        try:
+            series = await source.resolve_series(series_reference(url))
+            chapters = await source.series_chapters(series.series_id)
+        except (FetchError, ValueError) as exc:
+            raise DownloadError(f"نتونستم اطلاعات سری رو بگیرم: {esc(str(exc))}") from exc
+        if not chapters:
+            raise DownloadError("هیچ چپتری روی صفحه این کار پیدا نشد.")
+        latest = chapters[0]
+        title = series.title or latest.series_title or "chapter"
+        return source_name, latest.url, title, (latest.chapter_label or "?")
+
+    async def _send_chapter_zip(
+        self,
+        message,
+        chat_id: int,
+        source_name: str,
+        chapter_url: str,
+        series_title: str,
+        chapter_label: str,
+        *,
+        status_msg=None,
+    ) -> None:
+        lock_key = (chat_id, _key_token(f"{source_name}:{chapter_url}"))
+        if lock_key in self._active_downloads:
+            reply_txt = "⏳ این چپتر همین الان در حال دانلوده، یه لحظه صبر کن."
+            if status_msg:
+                await status_msg.edit_text(reply_txt)
+            else:
+                await message.reply_text(reply_txt)
+            return
+        self._active_downloads.add(lock_key)
+        base_url = self._source_base_url(source_name, chapter_url)
+        progress_txt = (
+            f"❄️ دارم «<b>{esc(series_title)}</b>» چپتر <b>{esc(fa(chapter_label))}</b> "
+            "رو دانلود و زیپ می‌کنم…"
+        )
+        if status_msg is None:
+            status_msg = await message.reply_text(progress_txt, parse_mode=ParseMode.HTML)
+        else:
+            await status_msg.edit_text(progress_txt, parse_mode=ParseMode.HTML)
+        temp_dir = None
+        try:
+            temp_dir, parts, page_count = await download_chapter_zip(
+                self.fetcher,
+                source_name,
+                chapter_url,
+                series_title,
+                chapter_label,
+                base_url=base_url,
+            )
+            total_parts = len(parts)
+            for idx, (filename, zip_path) in enumerate(parts, start=1):
+                part_txt = f" (بخش {fa(idx)}/{fa(total_parts)})" if total_parts > 1 else ""
+                caption = (
+                    f"🧊 <b>{esc(series_title)}</b> — چپتر {esc(fa(chapter_label))}{part_txt}\n"
+                    f"🔹 {fa(page_count)} صفحه · <code>{esc(source_name)}</code>"
+                )
+                with zip_path.open("rb") as fh:
+                    await message.reply_document(
+                        document=fh,
+                        filename=filename,
+                        caption=caption,
+                        parse_mode=ParseMode.HTML,
+                        read_timeout=120,
+                        write_timeout=120,
+                    )
+            await status_msg.delete()
+        except DownloadError as exc:
+            await status_msg.edit_text(
+                f"▫️ {esc(str(exc))}",
+                parse_mode=ParseMode.HTML,
+                reply_markup=self._back_markup(),
+            )
+        except Exception as exc:  # pragma: no cover - network dependent
+            logger.exception("دانلود زیپ ناموفق بود")
+            await status_msg.edit_text(
+                f"▫️ موقع دانلود/ارسال زیپ خطا پیش اومد: {esc(str(exc))}",
+                parse_mode=ParseMode.HTML,
+                reply_markup=self._back_markup(),
+            )
+        finally:
+            self._active_downloads.discard(lock_key)
+            if temp_dir is not None:
+                shutil.rmtree(temp_dir, ignore_errors=True)
+
+    async def _handle_download_latest_url(self, message, chat_id: int, url: str) -> None:
+        status_msg = await message.reply_text(
+            "🔎 دارم آخرین چپتر این لینک رو پیدا می‌کنم…",
+            parse_mode=ParseMode.HTML,
+        )
+        try:
+            source_name, ch_url, title, label = await self._resolve_download_target_from_url(url)
+        except DownloadError as exc:
+            await status_msg.edit_text(
+                f"▫️ {str(exc)}",
+                parse_mode=ParseMode.HTML,
+                reply_markup=self._back_markup(),
+            )
+            return
+        await self._send_chapter_zip(
+            message, chat_id, source_name, ch_url, title, label, status_msg=status_msg
+        )
+
     # commands --------------------------------------------------------------
 
     async def cmd_start(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         chat_id = update.effective_chat.id
+        self._awaiting_download.discard(chat_id)
         self.storage.register_chat(chat_id, default_feed=True)
-        chat = self.storage.chat(chat_id)
-        feed_state = "🟢 روشن" if chat.get("feed") else "🔴 خاموش"
-        interval_txt = format_interval_fa(
-            self.settings.interval_minutes, self.settings.check_align_hour
-        )
-        active_count = sum(1 for name in self.sources if name != "auto")
-        text = (
-            "سلام! 👋 خوش اومدی.\n\n"
-            "خیالت راحت باشه، لازم نیست خودت مدام سایت‌ها رو چک کنی:\n"
-            f"• ⏰ <b>{interval_txt} خودکار</b> همه سایت‌ها رو می‌گردم.\n"
-            "• 🆕 هر <b>کار جدیدی</b> (چپتر ۱) اضافه بشه، سریع همینجا بهت خبر میدم.\n"
-            "• 📖 از <b>کارهایی که فالو کردی</b> چپتر تازه بیاد، بلافاصله می‌فرستم.\n\n"
-            "➕ <b>چطوری کارهای خودت رو اضافه کنی؟</b>\n"
-            "فقط لینک صفحه مانهوا رو همینجا بفرست (حتی چندتا لینک با هم!) — خودم می‌فهمم مال کدوم سایته و فالوش می‌کنم.\n\n"
-            f"🔔 اعلان کارهای جدید: <b>{feed_state}</b>\n"
-            f"🌐 سایت‌های فعال: <b>{fa(active_count)} سایت</b> (+ شناسایی خودکار سایت‌های جدید)"
+        await update.message.reply_text(
+            "❄️ به ربات خوش اومدی",
+            reply_markup=MAIN_MENU,
         )
         await update.message.reply_text(
-            text, parse_mode=ParseMode.HTML, reply_markup=MAIN_MENU
+            self._start_text(chat_id),
+            parse_mode=ParseMode.HTML,
+            reply_markup=self._main_inline_markup(),
         )
 
     async def cmd_help(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        chat_id = update.effective_chat.id
+        self._awaiting_download.discard(chat_id)
         interval_txt = format_interval_fa(
             self.settings.interval_minutes, self.settings.check_align_hour
         )
         text = (
-            "📌 <b>راهنمای سریع</b>\n"
-            "━━━━━━━━━━━━━━\n"
-            f"من {interval_txt} خودکار سایت‌ها رو چک می‌کنم؛ نیازی به کار دستی نیست.\n\n"
-            "• <b>فالو کردن کارهای خودت:</b> فقط لینک صفحه مانهوا رو تو چت بفرست (تکی یا چندتایی). "
-            "یا از دستور <code>/follow لینک</code> استفاده کن.\n"
-            f"• <b>{BTN_LIST}:</b> دیدن و حذف کارهایی که فالو کردی.\n"
-            f"• <b>{BTN_NEW}:</b> نشون دادن کارهای جدیدی (چپتر ۱) که الان رو سایت‌ها هستن.\n"
-            f"• <b>{BTN_CHECK}:</b> اگه خواستی خارج از نوبت همین الان چک کنم.\n"
-            f"• <b>{BTN_SETTINGS}:</b> روشن/خاموش کردن اعلان کارهای جدید.\n"
-            "• <b>📥 دانلود زیپ:</b> زیر پیام چپتر جدید روی دکمه دانلود بزن تا فایل زیپش رو برات بفرستم.\n"
-            "• <code>/latest نام_سایت</code>: دیدن آخرین چپترهای یک سایت خاص."
+            "❄️ <b>راهنمای سریع</b>\n"
+            f"{COOL_LINE}\n"
+            f"ربات {interval_txt} خودکار همه سایت‌ها رو چک می‌کنه.\n\n"
+            "🔹 <b>افزودن کار:</b> لینک مانهوا رو مستقیم بفرست (تکی یا چندتایی).\n"
+            "🔹 <b>دانلود آخرین چپتر:</b> دکمه «⬇️ دانلود آخرین چپتر» یا <code>/dl لینک</code>.\n"
+            "🔹 <b>کارهای من:</b> دیدن لیست و حذف با دکمه شیشه‌ای.\n"
+            "🔹 <b>کارهای جدید:</b> اسکن لحظه‌ای کارهای تازه (چپتر ۱ تا ۳).\n"
+            "🔹 <b>تنظیمات:</b> روشن/خاموش کردن اعلان کارهای جدید و چک فوری.\n"
+            "🔹 <code>/latest نام_سایت</code> · آخرین چپترهای یک سایت خاص."
         )
         await update.message.reply_text(
-            text, parse_mode=ParseMode.HTML, reply_markup=MAIN_MENU
+            text, parse_mode=ParseMode.HTML, reply_markup=self._main_inline_markup()
         )
 
-    async def cmd_sites(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-        if not self.sources:
-            await update.message.reply_text(
-                "فعلاً هیچ سایتی فعال نیست؛ فایل sites.json رو چک کن.", reply_markup=MAIN_MENU
-            )
+    async def cmd_dl(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        chat_id = update.effective_chat.id
+        urls = URL_RE.findall(" ".join(context.args or []))
+        if urls:
+            self._awaiting_download.discard(chat_id)
+            await self._handle_download_latest_url(update.message, chat_id, urls[0])
             return
-        lines = ["🌐 <b>سایت‌هایی که الان چک می‌کنم</b>", "━━━━━━━━━━━━━━"]
-        for name in sorted(self.sources):
-            if name == "auto":
-                continue
-            source = self.sources[name]
-            if isinstance(source, CssSiteSource):
-                url = source.config.base_url
-                lines.append(f'• <code>{esc(name)}</code> — <a href="{html.escape(url, quote=True)}">{esc(_host(url))}</a>')
-            else:
-                lines.append('• <code>mangadex</code> — <a href="https://mangadex.org">mangadex.org</a>')
-        lines.append("\n💡 برای فالو کردن، لینک هر سایتی رو بفرست؛ سایت‌های جدید رو هم خودکار تشخیص می‌دم و اگه باز نشد، معادلش رو تو منابع مانهوا/مانها جستجو می‌کنم!")
+        self._awaiting_download.add(chat_id)
+        text, markup = self._dl_prompt_text_and_markup()
+        await update.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
+
+    async def cmd_sites(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        self._awaiting_download.discard(update.effective_chat.id)
+        text, markup = self._sites_text_and_markup()
         await update.message.reply_text(
-            "\n".join(lines),
+            text,
             parse_mode=ParseMode.HTML,
             disable_web_page_preview=True,
-            reply_markup=MAIN_MENU,
+            reply_markup=markup,
         )
 
     async def cmd_settings(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         chat_id = update.effective_chat.id
+        self._awaiting_download.discard(chat_id)
         text, markup = self._settings_text_and_markup(chat_id)
         await update.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
 
-    async def cmd_new(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-        status_msg = await update.message.reply_text("دارم دنبال کارهای جدید (چپتر ۱) تو سایت‌ها می‌گردم… 🔎")
+    async def _scan_new_works_text(self) -> str:
         found_sections: list[str] = []
         for source_name in self.settings.feed_sources:
             source = self.sources.get(source_name)
@@ -631,25 +881,34 @@ class ManhwaBot:
                 ):
                     new_works.append(series_chapters[0])
             if new_works:
-                lines = [f"🌐 <b>{esc(source_name)}</b>"]
+                lines = [f"🔹 <b>{esc(source_name)}</b>"]
                 for ch in new_works[:8]:
                     label = esc(fa(ch.chapter_label or "?"))
                     link = html.escape(ch.url, quote=True)
-                    lines.append(f'• <a href="{link}">{esc(ch.series_title)}</a> — چپتر {label}')
+                    lines.append(f'◦ <a href="{link}">{esc(ch.series_title)}</a> — چپتر {label}')
                 found_sections.append("\n".join(lines))
 
         if not found_sections:
-            await status_msg.edit_text(
-                "الان تو صفحه اول سایت‌ها کار جدیدی با چپتر ۱ پیدا نکردم 👍\n"
-                "نگران نباش، خودم خودکار هر چند ساعت چک می‌کنم و هر وقت کار جدیدی بیاد خبرت می‌کنم."
+            return (
+                "❄️ <b>کارهای جدید</b>\n"
+                f"{COOL_LINE}\n"
+                "الان تو صفحه اول سایت‌ها کار جدیدی با چپتر ۱ تا ۳ پیدا نکردم.\n"
+                "خودم سر وقت خودکار دوباره چک می‌کنم."
             )
-            return
 
-        header = "🆕 <b>کارهای جدیدی که الان رو سایت‌ها پیدا کردم (چپتر ۱ تا ۳):</b>\n━━━━━━━━━━━━━━\n\n"
+        header = f"❄️ <b>کارهای جدید روی سایت‌ها (چپتر ۱ تا ۳)</b>\n{COOL_LINE}\n\n"
         body = "\n\n".join(found_sections)
-        text = (header + body)[:4000]
+        return (header + body)[:4000]
+
+    async def cmd_new(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        self._awaiting_download.discard(update.effective_chat.id)
+        status_msg = await update.message.reply_text("❄️ دارم دنبال کارهای جدید می‌گردم…")
+        text = await self._scan_new_works_text()
         await status_msg.edit_text(
-            text, parse_mode=ParseMode.HTML, disable_web_page_preview=True
+            text,
+            parse_mode=ParseMode.HTML,
+            disable_web_page_preview=True,
+            reply_markup=self._back_markup(),
         )
 
     async def cmd_latest(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -761,22 +1020,29 @@ class ManhwaBot:
             f"🗑 از لیستت حذف شد: {info.get('title') or key}", reply_markup=MAIN_MENU
         )
 
-    def _build_list_message(self, chat_id: int) -> tuple[str, InlineKeyboardMarkup | None]:
+    def _build_list_message(self, chat_id: int) -> tuple[str, InlineKeyboardMarkup]:
         follows = self.storage.follows(chat_id)
         chat = self.storage.chat(chat_id)
-        feed_state = "🟢 روشن" if chat.get("feed") else "🔴 خاموش"
+        feed_state = "💠 روشن" if chat.get("feed") else "▫️ خاموش"
         if not follows:
             text = (
-                "📚 <b>لیست کارهای تو فعلاً خالیه!</b>\n"
-                f"🔔 اعلان کارهای جدید: {feed_state}\n\n"
-                "برای اضافه کردن، فقط لینک هر مانهوایی که می‌خونی رو همینجا بفرست (تکی یا چندتایی)."
+                "📚 <b>لیست کارهای من</b>\n"
+                f"{COOL_LINE}\n"
+                f"🔹 اعلان کارهای جدید: <b>{feed_state}</b>\n\n"
+                "فعلاً لیستت خالیه؛ لینک هر مانهوایی که می‌خونی رو بفرست تا اضافه‌ش کنم."
             )
-            return text, None
+            markup = InlineKeyboardMarkup(
+                [
+                    [InlineKeyboardButton("➕ افزودن کار", callback_data="nav:add")],
+                    [InlineKeyboardButton("‹ بازگشت به منوی اصلی", callback_data="nav:home")],
+                ]
+            )
+            return text, markup
 
         lines = [
-            f"📚 <b>کارهایی که دنبال می‌کنی ({fa(len(follows))} تا)</b>",
-            f"🔔 اعلان کارهای جدید: {feed_state}",
-            "━━━━━━━━━━━━━━",
+            f"📚 <b>کارهای من</b> · {fa(len(follows))} کار",
+            f"🔹 اعلان کارهای جدید: <b>{feed_state}</b>",
+            COOL_LINE,
         ]
         buttons: list[list[InlineKeyboardButton]] = []
         row: list[InlineKeyboardButton] = []
@@ -787,29 +1053,36 @@ class ManhwaBot:
             url = info.get("url") or ""
             name = f'<a href="{html.escape(url, quote=True)}">{title}</a>' if url else title
             last = info.get("last") or ""
-            suffix = f" — چپتر {esc(fa(last))}" if last else ""
+            suffix = f" · چپتر {esc(fa(last))}" if last else ""
             lines.append(f"{fa(index)}. {name}{suffix} <i>({esc(source_name)})</i>")
             if index <= 12:
                 tok = self._register_action_key(key)
-                row.append(InlineKeyboardButton(f"🗑 حذف {fa(index)}", callback_data=f"unf:{tok}"))
-                if len(row) == 3:
+                row.append(InlineKeyboardButton(f"🗑 {fa(index)}", callback_data=f"unf:{tok}"))
+                if len(row) == 4:
                     buttons.append(row)
                     row = []
         if row:
             buttons.append(row)
         if len(follows) > 12:
-            lines.append("\nبرای حذف شماره‌های بالاتر بزن: <code>/unfollow شماره</code>")
-        markup = InlineKeyboardMarkup(buttons) if buttons else None
-        return "\n".join(lines), markup
+            lines.append("\n▫️ برای حذف شماره‌های بالاتر بزن: <code>/unfollow شماره</code>")
+        buttons.append(
+            [
+                InlineKeyboardButton("⬇️ دانلود آخرین چپتر", callback_data="nav:dl"),
+                InlineKeyboardButton("➕ افزودن کار", callback_data="nav:add"),
+            ]
+        )
+        buttons.append([InlineKeyboardButton("‹ بازگشت به منوی اصلی", callback_data="nav:home")])
+        return "\n".join(lines), InlineKeyboardMarkup(buttons)
 
     async def cmd_list(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         chat_id = update.effective_chat.id
+        self._awaiting_download.discard(chat_id)
         text, markup = self._build_list_message(chat_id)
         await update.message.reply_text(
             text,
             parse_mode=ParseMode.HTML,
             disable_web_page_preview=True,
-            reply_markup=markup or MAIN_MENU,
+            reply_markup=markup,
         )
 
     async def cmd_feed(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -867,6 +1140,7 @@ class ManhwaBot:
     async def on_text(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not update.message or not update.message.text:
             return
+        chat_id = update.effective_chat.id
         text = update.message.text.strip()
 
         if text == BTN_LIST:
@@ -875,17 +1149,21 @@ class ManhwaBot:
         if text == BTN_NEW:
             await self.cmd_new(update, context)
             return
+        if text == BTN_DL_LATEST:
+            self._awaiting_download.add(chat_id)
+            prompt, markup = self._dl_prompt_text_and_markup()
+            await update.message.reply_text(prompt, parse_mode=ParseMode.HTML, reply_markup=markup)
+            return
         if text == BTN_ADD:
+            self._awaiting_download.discard(chat_id)
             await update.message.reply_text(
-                "➕ <b>اضافه کردن کار به لیستت</b>\n"
-                "━━━━━━━━━━━━━━\n"
-                "خیلی راحته! فقط لینک صفحه مانهوا رو همینجا بفرست.\n"
-                "حتی اگه ۱۰ تا لینک داری، همه‌شون رو تو یه پیام (خط به خط) بفرست تا یک‌جا برات فالو کنم 👍",
+                self._add_text(),
                 parse_mode=ParseMode.HTML,
-                reply_markup=MAIN_MENU,
+                reply_markup=self._back_markup(),
             )
             return
         if text == BTN_CHECK:
+            self._awaiting_download.discard(chat_id)
             await self.cmd_check(update, context)
             return
         if text == BTN_SITES:
@@ -897,12 +1175,15 @@ class ManhwaBot:
 
         urls = URL_RE.findall(text)
         if urls:
-            chat_id = update.effective_chat.id
             unique_urls = list(dict.fromkeys(urls))
+            if chat_id in self._awaiting_download:
+                self._awaiting_download.discard(chat_id)
+                await self._handle_download_latest_url(update.message, chat_id, unique_urls[0])
+                return
             wait_msg = await update.message.reply_text(
-                f"دارم {fa(len(unique_urls))} لینک رو بررسی و اضافه می‌کنم… ⏳"
+                f"❄️ دارم {fa(len(unique_urls))} لینک رو بررسی و اضافه می‌کنم…"
                 if len(unique_urls) > 1
-                else "یه لحظه، دارم این لینک رو چک می‌کنم… ⏳"
+                else "❄️ یه لحظه، دارم این لینک رو بررسی می‌کنم…"
             )
             results: list[str] = []
             buttons: list[list[InlineKeyboardButton]] = []
@@ -914,13 +1195,22 @@ class ManhwaBot:
                 "\n\n".join(results)[:4000],
                 parse_mode=ParseMode.HTML,
                 disable_web_page_preview=True,
-                reply_markup=InlineKeyboardMarkup(buttons[:8]) if buttons else None,
+                reply_markup=InlineKeyboardMarkup(buttons[:8]) if buttons else self._back_markup(),
+            )
+            return
+
+        if chat_id in self._awaiting_download:
+            prompt, markup = self._dl_prompt_text_and_markup()
+            await update.message.reply_text(
+                "▫️ لطفاً یک لینک معتبر بفرست، یا انصراف بزن.\n\n" + prompt,
+                parse_mode=ParseMode.HTML,
+                reply_markup=markup,
             )
             return
 
         await update.message.reply_text(
-            "متوجه نشدم 😅 یا از دکمه‌های پایین استفاده کن، یا اگه می‌خوای کاری رو فالو کنی مستقیم لینکش رو بفرست.",
-            reply_markup=MAIN_MENU,
+            "❄️ می‌تونی از دکمه‌های شیشه‌ای پایین استفاده کنی یا مستقیم لینک مانهوا بفرستی.",
+            reply_markup=self._main_inline_markup(),
         )
 
     # inline button callbacks -----------------------------------------------
@@ -933,6 +1223,70 @@ class ManhwaBot:
         chat_id = query.message.chat_id if query.message else update.effective_chat.id
         data = query.data
 
+        if data in {"nav:home", "nav:cancel"}:
+            self._awaiting_download.discard(chat_id)
+            await query.edit_message_text(
+                self._start_text(chat_id),
+                parse_mode=ParseMode.HTML,
+                reply_markup=self._main_inline_markup(),
+            )
+            return
+
+        if data == "nav:list":
+            self._awaiting_download.discard(chat_id)
+            text, markup = self._build_list_message(chat_id)
+            await query.edit_message_text(
+                text,
+                parse_mode=ParseMode.HTML,
+                disable_web_page_preview=True,
+                reply_markup=markup,
+            )
+            return
+
+        if data == "nav:new":
+            self._awaiting_download.discard(chat_id)
+            await query.edit_message_text("❄️ دارم دنبال کارهای جدید می‌گردم…")
+            text = await self._scan_new_works_text()
+            await query.edit_message_text(
+                text,
+                parse_mode=ParseMode.HTML,
+                disable_web_page_preview=True,
+                reply_markup=self._back_markup(),
+            )
+            return
+
+        if data == "nav:dl":
+            self._awaiting_download.add(chat_id)
+            text, markup = self._dl_prompt_text_and_markup()
+            await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
+            return
+
+        if data == "nav:add":
+            self._awaiting_download.discard(chat_id)
+            await query.edit_message_text(
+                self._add_text(),
+                parse_mode=ParseMode.HTML,
+                reply_markup=self._back_markup(),
+            )
+            return
+
+        if data == "nav:sites":
+            self._awaiting_download.discard(chat_id)
+            text, markup = self._sites_text_and_markup()
+            await query.edit_message_text(
+                text,
+                parse_mode=ParseMode.HTML,
+                disable_web_page_preview=True,
+                reply_markup=markup,
+            )
+            return
+
+        if data == "nav:settings":
+            self._awaiting_download.discard(chat_id)
+            text, markup = self._settings_text_and_markup(chat_id)
+            await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
+            return
+
         if data in {"feed:on", "feed:off"}:
             self.storage.set_feed(chat_id, data == "feed:on")
             text, markup = self._settings_text_and_markup(chat_id)
@@ -940,10 +1294,13 @@ class ManhwaBot:
             return
 
         if data == "do:check":
-            await query.edit_message_text("دارم همه سایت‌ها و کارهات رو چک می‌کنم، یه لحظه… 🔎")
+            self._awaiting_download.discard(chat_id)
+            await query.edit_message_text("❄️ دارم همه سایت‌ها و کارهات رو چک می‌کنم…")
             await self._run_manual_check(
                 chat_id,
-                lambda txt: query.edit_message_text(txt, parse_mode=ParseMode.HTML),
+                lambda txt: query.edit_message_text(
+                    txt, parse_mode=ParseMode.HTML, reply_markup=self._back_markup()
+                ),
             )
             return
 
@@ -958,12 +1315,12 @@ class ManhwaBot:
             title = info.get("title") or series_key
             if added:
                 await query.message.reply_text(
-                    f"✅ «<b>{esc(title)}</b>» فالو شد! چپترهای بعدیش بیاد خبرت می‌کنم.",
+                    f"💠 «<b>{esc(title)}</b>» فالو شد! چپترهای بعدیش بیاد خبرت می‌کنم.",
                     parse_mode=ParseMode.HTML,
-                    reply_markup=MAIN_MENU,
+                    reply_markup=self._back_markup(),
                 )
             else:
-                await query.message.reply_text(f"ℹ️ «{title}» از قبل تو لیستت هست.")
+                await query.message.reply_text(f"▫️ «{title}» از قبل تو لیستت هست.")
             return
 
         if data.startswith("sf:"):
@@ -972,11 +1329,13 @@ class ManhwaBot:
             if not payload:
                 await query.message.reply_text("این پیشنهاد قدیمی شده؛ لینک رو دوباره بفرست.")
                 return
-            wait_msg = await query.message.reply_text("یه لحظه، دارم اضافه‌ش می‌کنم… ⏳")
+            wait_msg = await query.message.reply_text("❄️ یه لحظه، دارم اضافه‌ش می‌کنم…")
             _, reply = await self._follow_single(
                 chat_id, payload.get("source", ""), payload.get("url", "")
             )
-            await wait_msg.edit_text(reply, parse_mode=ParseMode.HTML)
+            await wait_msg.edit_text(
+                reply, parse_mode=ParseMode.HTML, reply_markup=self._back_markup()
+            )
             return
 
         if data.startswith("dl:"):
@@ -985,66 +1344,14 @@ class ManhwaBot:
             if not target:
                 await query.message.reply_text("اطلاعات دانلود این چپتر دیگه موجود نیست.")
                 return
-            lock_key = (chat_id, token)
-            if lock_key in self._active_downloads:
-                await query.message.reply_text("این چپتر همین الان در حال دانلوده، یه لحظه صبر کن ⏳")
-                return
-            self._active_downloads.add(lock_key)
-            source_name = target.get("source", "")
-            chapter_url = target.get("url", "")
-            series_title = target.get("title", "chapter")
-            chapter_label = target.get("label", "?")
-            source = self.sources.get(source_name)
-            if isinstance(source, CssSiteSource):
-                base_url = source.config.base_url
-            elif source_name == "auto" and chapter_url:
-                parsed_ch = urlparse(chapter_url)
-                base_url = f"{parsed_ch.scheme}://{parsed_ch.netloc}" if parsed_ch.netloc else ""
-            else:
-                base_url = ""
-            status_msg = await query.message.reply_text(
-                f"⏳ دارم «<b>{esc(series_title)}</b>» چپتر {esc(fa(chapter_label))} رو دانلود و زیپ می‌کنم…",
-                parse_mode=ParseMode.HTML,
+            await self._send_chapter_zip(
+                query.message,
+                chat_id,
+                target.get("source", ""),
+                target.get("url", ""),
+                target.get("title", "chapter"),
+                target.get("label", "?"),
             )
-            temp_dir = None
-            try:
-                temp_dir, parts, page_count = await download_chapter_zip(
-                    self.fetcher,
-                    source_name,
-                    chapter_url,
-                    series_title,
-                    chapter_label,
-                    base_url=base_url,
-                )
-                total_parts = len(parts)
-                for idx, (filename, zip_path) in enumerate(parts, start=1):
-                    part_txt = f" (بخش {fa(idx)}/{fa(total_parts)})" if total_parts > 1 else ""
-                    caption = (
-                        f"📦 <b>{esc(series_title)}</b> — چپتر {esc(fa(chapter_label))}{part_txt}\n"
-                        f"🖼 {fa(page_count)} صفحه"
-                    )
-                    with zip_path.open("rb") as fh:
-                        await query.message.reply_document(
-                            document=fh,
-                            filename=filename,
-                            caption=caption,
-                            parse_mode=ParseMode.HTML,
-                            read_timeout=120,
-                            write_timeout=120,
-                        )
-                await status_msg.delete()
-            except DownloadError as exc:
-                await status_msg.edit_text(f"❌ {esc(str(exc))}", parse_mode=ParseMode.HTML)
-            except Exception as exc:  # pragma: no cover - network dependent
-                logger.exception("دانلود زیپ ناموفق بود")
-                await status_msg.edit_text(
-                    f"❌ موقع دانلود/ارسال زیپ خطا پیش اومد: {esc(str(exc))}",
-                    parse_mode=ParseMode.HTML,
-                )
-            finally:
-                self._active_downloads.discard(lock_key)
-                if temp_dir is not None:
-                    shutil.rmtree(temp_dir, ignore_errors=True)
             return
 
         if data.startswith("unf:"):

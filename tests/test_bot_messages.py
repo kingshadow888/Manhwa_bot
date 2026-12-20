@@ -34,7 +34,7 @@ def test_persian_digits_and_html_escaping():
     assert fa(12) == "۱۲"
     message = chapter_message(chapter(series_title='A <b> & "B"'))
     assert "A &lt;b&gt; &amp;" in message
-    assert "چپتر ۱۲ منتشر شد" in message
+    assert "چپتر <b>۱۲</b> منتشر شد" in message
     assert 'href="https://mangadex.org/chapter/xyz"' in message
 
 
@@ -81,7 +81,7 @@ def test_new_series_notification_shows_badge():
         is_new_series=True,
     )
     message = notification_message(notification)
-    assert "🆕 کار جدید:" in message
+    assert "💠 کار جدید" in message
 
 
 def test_detect_source_from_url_and_interval_formatting():
@@ -128,3 +128,58 @@ def test_chapter_message_respects_series_title_override():
     msg = chapter_message(ch, "https://example.com/s", series_title_override="Real Title")
     assert "Real Title" in msg
     assert "WhatsApp" not in msg
+
+
+def test_resolve_download_target_latest_and_direct():
+    import asyncio
+    from manhwa_bot.bot import ManhwaBot
+    from manhwa_bot.models import Series
+
+    class DummySrc:
+        async def resolve_series(self, ref):
+            return Series("mangadex", "abc", "Frost Blade", "https://mangadex.org/title/abc")
+
+        async def series_chapters(self, sid):
+            return [chapter("42", series_title="Frost Blade"), chapter("41", series_title="Frost Blade")]
+
+    bot = ManhwaBot.__new__(ManhwaBot)
+    bot.sources = {
+        "mangadex": DummySrc(),
+        "asura": CssSiteSource(
+            None,
+            SiteConfig.from_dict(
+                {
+                    "name": "asura",
+                    "base_url": "https://asurascans.com",
+                    "latest_url": "https://asurascans.com/",
+                    "list_selector": "a",
+                    "chapter_url_regex": "/comics/(?P<slug>[^/]+)/chapter/(?P<chapter>[^/?#]+)",
+                }
+            ),
+        ),
+    }
+
+    # Series URL -> picks latest chapter (42)
+    src, url, title, label = asyncio.run(
+        bot._resolve_download_target_from_url("https://mangadex.org/title/abc")
+    )
+    assert (src, title, label) == ("mangadex", "Frost Blade", "42")
+    assert url == "https://mangadex.org/chapter/xyz"
+
+    # Direct chapter URL -> uses exact URL
+    src2, url2, title2, label2 = asyncio.run(
+        bot._resolve_download_target_from_url("https://asurascans.com/comics/solo-leveling/chapter/105")
+    )
+    assert (src2, url2, title2, label2) == (
+        "asura",
+        "https://asurascans.com/comics/solo-leveling/chapter/105",
+        "Solo Leveling",
+        "105",
+    )
+
+    # Inline glass menu includes the new download-latest button
+    markup = bot._main_inline_markup()
+    callbacks = [btn.callback_data for row in markup.inline_keyboard for btn in row]
+    assert "nav:dl" in callbacks
+    assert "nav:list" in callbacks
+    assert "nav:settings" in callbacks
